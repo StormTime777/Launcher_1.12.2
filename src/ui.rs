@@ -2,21 +2,13 @@ use crate::downloader::download_and_install_pack;
 use crate::installer::{install_minecraft, ProgressUpdate};
 use crate::runner::launch_minecraft;
 use crate::settings::{LauncherPaths, LauncherSettings};
+use crate::ui_themes::{Theme, ThemeMode};
 use crate::updater::{check_for_update, download_and_apply_update, UpdateInfo, CURRENT_VERSION};
-use eframe::egui::{self, Color32, RichText, Rounding, Vec2};
+use eframe::egui::{self, RichText, Rounding, Vec2};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use sysinfo::System;
-
-const BG_COLOR: Color32 = Color32::from_rgb(30, 30, 34);
-const HEADER_COLOR: Color32 = Color32::from_rgb(35, 35, 40);
-const PANEL_COLOR: Color32 = Color32::from_rgb(39, 39, 44);
-const FIELD_COLOR: Color32 = Color32::from_rgb(27, 27, 31);
-const FG_COLOR: Color32 = Color32::from_rgb(235, 235, 240);
-const TITLE_COLOR: Color32 = Color32::from_rgb(150, 150, 160);
-const SECONDARY_COLOR: Color32 = Color32::from_rgb(155, 155, 165);
-const ACCENT_COLOR: Color32 = Color32::from_rgb(125, 95, 220);
 
 const SETTINGS_SIZE: Vec2 = Vec2::new(554.0, 615.0);
 const PROGRESS_SIZE: Vec2 = Vec2::new(420.0, 130.0);
@@ -45,21 +37,23 @@ fn open_folder(path: &Path) {
     }
 }
 
-fn folder_button(ui: &mut egui::Ui, size: Vec2) -> egui::Response {
+fn folder_button(ui: &mut egui::Ui, size: Vec2, theme: &Theme) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let bg = if response.is_pointer_button_down_on() {
-            ACCENT_COLOR
+            theme.accent
         } else if response.hovered() {
-            Color32::from_rgb(52, 52, 60)
+            theme.hover
         } else {
-            PANEL_COLOR
+            theme.panel
         };
 
-        let icon_color = if response.hovered() || response.is_pointer_button_down_on() {
-            Color32::WHITE
+        let icon_color = if response.is_pointer_button_down_on() {
+            theme.accent_text
+        } else if response.hovered() {
+            theme.fg
         } else {
-            SECONDARY_COLOR
+            theme.secondary
         };
 
         let painter = ui.painter();
@@ -67,7 +61,7 @@ fn folder_button(ui: &mut egui::Ui, size: Vec2) -> egui::Response {
         painter.rect_stroke(
             rect,
             Rounding::same(4.0),
-            egui::Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 66)),
+            egui::Stroke::new(1.0_f32, theme.border),
         );
 
         let c = rect.center();
@@ -92,6 +86,59 @@ fn folder_button(ui: &mut egui::Ui, size: Vec2) -> egui::Response {
         painter.rect_filled(body, Rounding::same(2.0), icon_color);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn theme_toggle_button(ui: &mut egui::Ui, size: Vec2, theme: &Theme) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if response.is_pointer_button_down_on() {
+            theme.accent
+        } else if response.hovered() {
+            theme.hover
+        } else {
+            theme.panel
+        };
+
+        let icon_color = if response.is_pointer_button_down_on() {
+            theme.accent_text
+        } else if response.hovered() {
+            theme.fg
+        } else {
+            theme.secondary
+        };
+
+        let painter = ui.painter();
+        painter.rect_filled(rect, Rounding::same(4.0), bg);
+        painter.rect_stroke(
+            rect,
+            Rounding::same(4.0),
+            egui::Stroke::new(1.0_f32, theme.border),
+        );
+
+        let c = rect.center();
+        if theme.is_dark {
+            // Иконка солнца (переключить на светлую)
+            painter.circle_filled(c, 4.2, icon_color);
+            let stroke = egui::Stroke::new(1.5_f32, icon_color);
+            for i in 0..8 {
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let dir = Vec2::new(angle.cos(), angle.sin());
+                painter.line_segment([c + dir * 6.8, c + dir * 9.2], stroke);
+            }
+        } else {
+            // Иконка полумесяца (переключить на тёмную)
+            painter.circle_filled(c, 7.0, icon_color);
+            painter.circle_filled(c + Vec2::new(3.2, -2.2), 6.0, bg);
+        }
+    }
+    let hint = if theme.is_dark {
+        "Переключить на светлую тему"
+    } else {
+        "Переключить на тёмную тему"
+    };
+    response
+        .on_hover_text(hint)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn resize_and_center(ctx: &egui::Context, target_size: Vec2) {
@@ -120,23 +167,6 @@ fn resize_and_center(ctx: &egui::Context, target_size: Vec2) {
     }
 }
 
-fn shifted_checkbox(ui: &mut egui::Ui, checked: &mut bool, text: &str) {
-    let row_height = ui.spacing().interact_size.y;
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), row_height),
-        egui::Sense::hover(),
-    );
-    let shifted = rect.translate(Vec2::new(-1.0, 0.0));
-    ui.allocate_new_ui(
-        egui::UiBuilder::new()
-            .max_rect(shifted)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        |ui| {
-            ui.checkbox(checked, text);
-        },
-    );
-}
-
 enum WorkerEvent {
     Progress(ProgressUpdate),
     Done,
@@ -155,6 +185,7 @@ enum Screen {
 pub struct LauncherApp {
     paths: LauncherPaths,
     settings: LauncherSettings,
+    theme_mode: ThemeMode,
     force_update: bool,
     max_system_ram: u32,
     warning: Option<String>,
@@ -171,6 +202,7 @@ impl LauncherApp {
 
         let mut settings = settings;
         settings.ram_gb = settings.ram_gb.clamp(1, total_gb);
+        let theme_mode = ThemeMode::from_id(&settings.theme);
 
         let (upd_tx, upd_rx) = mpsc::channel::<Option<UpdateInfo>>();
         std::thread::spawn(move || {
@@ -183,6 +215,7 @@ impl LauncherApp {
         Self {
             paths,
             settings,
+            theme_mode,
             force_update: false,
             max_system_ram: total_gb,
             warning: None,
@@ -233,6 +266,7 @@ impl LauncherApp {
         self.settings.username = self.settings.username.trim().to_string();
         self.settings.build_url = self.settings.build_url.trim().to_string();
         self.settings.java_args = self.settings.java_args.trim().to_string();
+        self.settings.theme = self.theme_mode.id().to_string();
 
         if self.settings.username.is_empty() {
             self.warning = Some("Введи игровой ник.".to_string());
@@ -316,7 +350,7 @@ impl LauncherApp {
 }
 
 impl eframe::App for LauncherApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(rx) = &self.update_check_rx {
             if let Ok(result) = rx.try_recv() {
                 self.available_update = result;
@@ -324,18 +358,14 @@ impl eframe::App for LauncherApp {
             }
         }
 
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = BG_COLOR;
-        visuals.extreme_bg_color = FIELD_COLOR;
-        visuals.override_text_color = Some(FG_COLOR);
-        visuals.selection.bg_fill = ACCENT_COLOR;
-        ctx.set_visuals(visuals);
+        let theme = Theme::from_mode(self.theme_mode);
+        theme.apply(ctx);
 
         if matches!(self.screen, Screen::Settings) {
             egui::TopBottomPanel::top("header")
                 .frame(
                     egui::Frame::none()
-                        .fill(HEADER_COLOR)
+                        .fill(theme.header)
                         .inner_margin(egui::Margin::symmetric(24.0, 16.0)),
                 )
                 .show(ctx, |ui| {
@@ -344,13 +374,13 @@ impl eframe::App for LauncherApp {
                             RichText::new("Настройки игры")
                                 .size(20.0)
                                 .strong()
-                                .color(TITLE_COLOR),
+                                .color(theme.title),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
                             ui.label(
                                 RichText::new(format!("v{CURRENT_VERSION}"))
                                     .size(12.0)
-                                    .color(SECONDARY_COLOR),
+                                    .color(theme.secondary),
                             );
                         });
                     });
@@ -364,13 +394,13 @@ impl eframe::App for LauncherApp {
         };
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_COLOR).inner_margin(panel_margin))
+            .frame(egui::Frame::none().fill(theme.bg).inner_margin(panel_margin))
             .show(ctx, |ui| match &mut self.screen {
                 Screen::Settings => {
                     if let Some(upd) = self.available_update.clone() {
                         egui::Frame::none()
-                            .fill(PANEL_COLOR)
-                            .stroke(egui::Stroke::new(1.0_f32, ACCENT_COLOR))
+                            .fill(theme.panel)
+                            .stroke(egui::Stroke::new(1.0_f32, theme.accent))
                             .rounding(Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                             .show(ui, |ui| {
@@ -381,7 +411,7 @@ impl eframe::App for LauncherApp {
                                             upd.version
                                         ))
                                         .size(13.0)
-                                        .color(FG_COLOR),
+                                        .color(theme.fg),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -390,9 +420,9 @@ impl eframe::App for LauncherApp {
                                                 RichText::new("Обновить")
                                                     .size(12.5)
                                                     .strong()
-                                                    .color(Color32::WHITE),
+                                                    .color(theme.accent_text),
                                             )
-                                            .fill(ACCENT_COLOR)
+                                            .fill(theme.accent)
                                             .rounding(Rounding::same(4.0));
 
                                             if ui.add(btn).clicked() {
@@ -409,7 +439,7 @@ impl eframe::App for LauncherApp {
                         RichText::new("ИГРОВОЙ НИК")
                             .size(11.0)
                             .strong()
-                            .color(SECONDARY_COLOR),
+                            .color(theme.secondary),
                     );
                     ui.add_space(4.0);
                     ui.add(
@@ -425,7 +455,7 @@ impl eframe::App for LauncherApp {
                         RichText::new("ССЫЛКА НА СБОРКУ")
                             .size(11.0)
                             .strong()
-                            .color(SECONDARY_COLOR),
+                            .color(theme.secondary),
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -444,7 +474,7 @@ impl eframe::App for LauncherApp {
                                 .font(egui::FontId::proportional(13.5)),
                         );
 
-                        if folder_button(ui, btn_size)
+                        if folder_button(ui, btn_size, &theme)
                             .on_hover_text("Открыть папку game")
                             .clicked()
                         {
@@ -457,7 +487,7 @@ impl eframe::App for LauncherApp {
                         RichText::new("АРГУМЕНТЫ JAVA")
                             .size(11.0)
                             .strong()
-                            .color(SECONDARY_COLOR),
+                            .color(theme.secondary),
                     );
                     ui.add_space(4.0);
                     ui.add(
@@ -471,7 +501,8 @@ impl eframe::App for LauncherApp {
 
                     ui.add_space(20.0);
                     egui::Frame::none()
-                        .fill(PANEL_COLOR)
+                        .fill(theme.panel)
+                        .stroke(egui::Stroke::new(1.0_f32, theme.border))
                         .rounding(Rounding::same(6.0))
                         .inner_margin(egui::Margin::same(16.0))
                         .show(ui, |ui| {
@@ -484,7 +515,7 @@ impl eframe::App for LauncherApp {
                                             RichText::new(format!("{} ГБ", self.settings.ram_gb))
                                                 .size(18.0)
                                                 .strong()
-                                                .color(ACCENT_COLOR),
+                                                .color(theme.accent),
                                         );
                                     },
                                 );
@@ -494,7 +525,7 @@ impl eframe::App for LauncherApp {
                                     "Всего в системе: {} ГБ",
                                     self.max_system_ram
                                 ))
-                                .color(SECONDARY_COLOR),
+                                .color(theme.secondary),
                             );
                             ui.add_space(8.0);
                             ui.spacing_mut().slider_width = ui.available_width();
@@ -507,7 +538,7 @@ impl eframe::App for LauncherApp {
                             );
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("1 ГБ").size(11.0).color(SECONDARY_COLOR),
+                                    RichText::new("1 ГБ").size(11.0).color(theme.secondary),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -515,7 +546,7 @@ impl eframe::App for LauncherApp {
                                         ui.label(
                                             RichText::new(format!("{} ГБ", self.max_system_ram))
                                                 .size(11.0)
-                                                .color(SECONDARY_COLOR),
+                                                .color(theme.secondary),
                                         );
                                     },
                                 );
@@ -523,45 +554,70 @@ impl eframe::App for LauncherApp {
                         });
 
                     ui.add_space(16.0);
-                    shifted_checkbox(ui, &mut self.force_update, "Принудительно обновить сборку");
+                    ui.checkbox(&mut self.force_update, "Принудительно обновить сборку");
                     ui.add_space(6.0);
-                    shifted_checkbox(
-                        ui,
+                    ui.checkbox(
                         &mut self.settings.no_gui,
                         "При следующем запуске пропустить GUI",
                     );
                     ui.add_space(6.0);
-                    shifted_checkbox(ui, &mut self.settings.use_ely_by, "Система скинов Ely.by");
-
+                    ui.checkbox(&mut self.settings.use_ely_by, "Система скинов Ely.by");
+                    
                     if let Some(warn) = &self.warning {
                         ui.add_space(10.0);
-                        ui.label(RichText::new(warn).color(Color32::from_rgb(240, 120, 120)));
+                        ui.label(RichText::new(warn).color(theme.warning));
                     }
 
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::RIGHT), |ui| {
-                        let clicked = ui
-                            .allocate_ui_with_layout(
-                                Vec2::new(162.0, 42.0),
-                                egui::Layout::centered_and_justified(
-                                    egui::Direction::LeftToRight,
-                                ),
-                                |ui| {
-                                    let btn = egui::Button::new(
-                                        RichText::new("Запустить")
-                                            .size(14.5)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(ACCENT_COLOR)
-                                    .rounding(Rounding::same(4.0));
-                                    ui.add(btn).clicked()
-                                },
-                            )
-                            .inner;
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 42.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                if theme_toggle_button(ui, Vec2::new(42.0, 42.0), &theme).clicked()
+                                {
+                                    self.theme_mode = self.theme_mode.toggle();
+                                    self.settings.theme = self.theme_mode.id().to_string();
+                                    let _ = self.paths.save_settings(&self.settings);
 
-                        if clicked || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            self.start_launch(ctx);
-                        }
+                                    let is_dark = self.theme_mode == ThemeMode::Dark;
+                                    #[cfg(windows)]
+                                    {
+                                        crate::apply_title_bar_theme(frame, is_dark);
+                                        crate::apply_window_icon(frame, is_dark);
+                                    }
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let clicked = ui
+                                            .allocate_ui_with_layout(
+                                                Vec2::new(162.0, 42.0),
+                                                egui::Layout::centered_and_justified(
+                                                    egui::Direction::LeftToRight,
+                                                ),
+                                                |ui| {
+                                                    let btn = egui::Button::new(
+                                                        RichText::new("Запустить")
+                                                            .size(14.5)
+                                                            .strong()
+                                                            .color(theme.accent_text),
+                                                    )
+                                                    .fill(theme.accent)
+                                                    .rounding(Rounding::same(4.0));
+                                                    ui.add(btn).clicked()
+                                                },
+                                            )
+                                            .inner;
+
+                                        if clicked || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        {
+                                            self.start_launch(ctx);
+                                        }
+                                    },
+                                );
+                            },
+                        );
                     });
                 }
 
@@ -586,18 +642,18 @@ impl eframe::App for LauncherApp {
 
                     ui.vertical_centered(|ui| {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(status.as_str()).size(14.5).color(FG_COLOR));
+                        ui.label(RichText::new(status.as_str()).size(14.5).color(theme.fg));
                         ui.add_space(12.0);
                         ui.add(
                             egui::ProgressBar::new(*percent as f32 / 100.0)
                                 .desired_height(20.0)
-                                .fill(ACCENT_COLOR),
+                                .fill(theme.accent),
                         );
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(format!("{}%", *percent))
                                 .size(13.0)
-                                .color(SECONDARY_COLOR),
+                                .color(theme.secondary),
                         );
                     });
 

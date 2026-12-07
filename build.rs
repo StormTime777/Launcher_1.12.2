@@ -1,7 +1,9 @@
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    println!("cargo:rerun-if-changed=avatar.ico");
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let mut res = winresource::WindowsResource::new();
-        res.set_icon("avatar2.ico");
-        res.compile().expect("Не удалось встроить иконку avatar2.ico");
+        res.set_icon("avatar.ico");
+        res.compile()
+            .expect("Не удалось встроить иконку avatar.ico");
     }
 }
