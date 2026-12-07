@@ -339,14 +339,14 @@ impl eframe::App for LauncherApp {
                         .inner_margin(egui::Margin::symmetric(24.0, 16.0)),
                 )
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::BOTTOM), |ui| {
                         ui.label(
                             RichText::new("Настройки игры")
                                 .size(20.0)
                                 .strong()
                                 .color(TITLE_COLOR),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
                             ui.label(
                                 RichText::new(format!("v{CURRENT_VERSION}"))
                                     .size(12.0)
