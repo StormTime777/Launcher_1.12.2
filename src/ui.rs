@@ -2,6 +2,7 @@ use crate::downloader::download_and_install_pack;
 use crate::installer::{install_minecraft, ProgressUpdate};
 use crate::runner::launch_minecraft;
 use crate::settings::{LauncherPaths, LauncherSettings};
+use crate::updater::{check_for_update, download_and_apply_update, UpdateInfo, CURRENT_VERSION};
 use eframe::egui::{self, Color32, RichText, Rounding, Vec2};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
@@ -69,7 +70,6 @@ fn folder_button(ui: &mut egui::Ui, size: Vec2) -> egui::Response {
             egui::Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 66)),
         );
 
-        // Векторная иконка папки
         let c = rect.center();
         let tab = egui::Rect::from_min_max(
             egui::Pos2::new(c.x - 8.0, c.y - 6.5),
@@ -158,6 +158,8 @@ pub struct LauncherApp {
     force_update: bool,
     max_system_ram: u32,
     warning: Option<String>,
+    available_update: Option<UpdateInfo>,
+    update_check_rx: Option<Receiver<Option<UpdateInfo>>>,
     screen: Screen,
 }
 
@@ -170,14 +172,61 @@ impl LauncherApp {
         let mut settings = settings;
         settings.ram_gb = settings.ram_gb.clamp(1, total_gb);
 
+        let (upd_tx, upd_rx) = mpsc::channel::<Option<UpdateInfo>>();
+        std::thread::spawn(move || {
+            let found = tokio::runtime::Runtime::new()
+                .ok()
+                .and_then(|rt| rt.block_on(check_for_update()).ok().flatten());
+            let _ = upd_tx.send(found);
+        });
+
         Self {
             paths,
             settings,
             force_update: false,
             max_system_ram: total_gb,
             warning: None,
+            available_update: None,
+            update_check_rx: Some(upd_rx),
             screen: Screen::Settings,
         }
+    }
+
+    fn start_update(&mut self, ctx: &egui::Context, info: UpdateInfo) {
+        let (tx, rx) = mpsc::channel::<WorkerEvent>();
+        let paths = self.paths.clone();
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            let rt = match tokio::runtime::Runtime::new() {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::Error(e.to_string()));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            };
+
+            let tx_cb = tx.clone();
+            let ctx_cb = ctx_clone.clone();
+            let cb = Arc::new(move |upd: ProgressUpdate| {
+                let _ = tx_cb.send(WorkerEvent::Progress(upd));
+                ctx_cb.request_repaint();
+            });
+
+            if let Err(e) = rt.block_on(download_and_apply_update(&paths, &info, Some(cb))) {
+                let _ = tx.send(WorkerEvent::Error(format!("{e:?}")));
+                ctx_clone.request_repaint();
+            }
+        });
+
+        resize_and_center(ctx, PROGRESS_SIZE);
+
+        self.screen = Screen::Installing {
+            percent: 0,
+            status: "Подготовка обновления...".to_string(),
+            rx,
+        };
     }
 
     fn start_launch(&mut self, ctx: &egui::Context) {
@@ -268,6 +317,13 @@ impl LauncherApp {
 
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.update_check_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.available_update = result;
+                self.update_check_rx = None;
+            }
+        }
+
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG_COLOR;
         visuals.extreme_bg_color = FIELD_COLOR;
@@ -283,12 +339,21 @@ impl eframe::App for LauncherApp {
                         .inner_margin(egui::Margin::symmetric(24.0, 16.0)),
                 )
                 .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new("Настройки игры")
-                            .size(20.0)
-                            .strong()
-                            .color(TITLE_COLOR),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Настройки игры")
+                                .size(20.0)
+                                .strong()
+                                .color(TITLE_COLOR),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("v{CURRENT_VERSION}"))
+                                    .size(12.0)
+                                    .color(SECONDARY_COLOR),
+                            );
+                        });
+                    });
                 });
         }
 
@@ -302,6 +367,44 @@ impl eframe::App for LauncherApp {
             .frame(egui::Frame::none().fill(BG_COLOR).inner_margin(panel_margin))
             .show(ctx, |ui| match &mut self.screen {
                 Screen::Settings => {
+                    if let Some(upd) = self.available_update.clone() {
+                        egui::Frame::none()
+                            .fill(PANEL_COLOR)
+                            .stroke(egui::Stroke::new(1.0_f32, ACCENT_COLOR))
+                            .rounding(Rounding::same(6.0))
+                            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Доступна новая версия лаунчера: v{}",
+                                            upd.version
+                                        ))
+                                        .size(13.0)
+                                        .color(FG_COLOR),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let btn = egui::Button::new(
+                                                RichText::new("Обновить")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(ACCENT_COLOR)
+                                            .rounding(Rounding::same(4.0));
+
+                                            if ui.add(btn).clicked() {
+                                                self.start_update(ctx, upd);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(12.0);
+                    }
+
                     ui.label(
                         RichText::new("ИГРОВОЙ НИК")
                             .size(11.0)

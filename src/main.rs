@@ -5,6 +5,7 @@ mod installer;
 mod runner;
 mod settings;
 mod ui;
+mod updater;
 
 use anyhow::Result;
 use eframe::egui;
@@ -16,6 +17,8 @@ use std::sync::Arc;
 const APP_ICON_BYTES: &[u8] = include_bytes!("../avatar2.ico");
 
 fn main() {
+    updater::cleanup_old_binary();
+
     let paths = match LauncherPaths::new() {
         Ok(p) => p,
         Err(e) => {
