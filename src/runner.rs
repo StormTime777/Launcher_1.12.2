@@ -1,3 +1,4 @@
+use crate::downloader::remove_tl_mods;
 use crate::installer::{
     ensure_vanilla_profile, find_forge_json, is_library_allowed, maven_name_to_path,
     FORGE_VERSION, MINECRAFT_VERSION,
@@ -26,6 +27,8 @@ pub fn launch_minecraft(
     use_ely_by: bool,
 ) -> Result<()> {
     paths.initialize()?;
+    let _ = remove_tl_mods(&paths.game);
+
     let username = username.trim();
     if username.is_empty() {
         anyhow::bail!("Ник не может быть пустым.");

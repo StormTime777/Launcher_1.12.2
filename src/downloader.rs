@@ -1,11 +1,12 @@
-use crate::installer::{build_http_client, extract_zip, ProgressCallback, ProgressUpdate};
+use crate::installer::{
+    build_http_client, detect_archive_format, extract_archive, ProgressCallback, ProgressUpdate,
+};
 use crate::settings::LauncherPaths;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::Value;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 use walkdir::WalkDir;
@@ -21,6 +22,10 @@ fn report(cb: &Option<ProgressCallback>, percent: u8, status: impl Into<String>)
 
 fn is_yandex_disk_url(url: &str) -> bool {
     url.contains("disk.yandex.") || url.contains("yadi.sk")
+}
+
+fn is_minecraft_inside_url(url: &str) -> bool {
+    url.contains("minecraft-inside.ru")
 }
 
 fn extract_google_drive_id(url: &str) -> Option<&str> {
@@ -46,10 +51,85 @@ fn extract_google_drive_id(url: &str) -> Option<&str> {
     None
 }
 
+fn extract_mc_inside_download_links(html: &str) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    let needle = "/download/";
+    let mut search_from = 0;
+
+    while let Some(rel_idx) = html[search_from..].find(needle) {
+        let abs_idx = search_from + rel_idx;
+        let after = &html[abs_idx + needle.len()..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+
+        if !digits.is_empty() {
+            let full_url = format!("https://minecraft-inside.ru/download/{digits}/");
+            if !found.iter().any(|(_, u)| u == &full_url) {
+                found.push((abs_idx, full_url));
+            }
+        }
+
+        search_from = abs_idx + needle.len();
+    }
+
+    found
+}
+
+async fn resolve_minecraft_inside_url(client: &Client, url: &str) -> Result<String> {
+    if let Some(rest) = url.split("minecraft-inside.ru/download/").nth(1) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return Ok(format!("https://minecraft-inside.ru/download/{digits}/"));
+        }
+    }
+
+    let html = client
+        .get(url)
+        .header("Referer", "https://minecraft-inside.ru/")
+        .send()
+        .await
+        .context("Не удалось открыть страницу на Minecraft Inside")?
+        .error_for_status()
+        .context("Minecraft Inside вернул ошибку при загрузке страницы")?
+        .text()
+        .await
+        .context("Не удалось прочитать HTML страницы Minecraft Inside")?;
+
+    let links = extract_mc_inside_download_links(&html);
+    if links.is_empty() {
+        anyhow::bail!(
+            "На странице Minecraft Inside не найдена ссылка для скачивания архива.\nПопробуй скопировать прямую ссылку вида https://minecraft-inside.ru/download/..."
+        );
+    }
+
+    // Если на странице несколько версий, ищем ту, рядом с которой в HTML указано "1.12.2"
+    if links.len() > 1 {
+        for (pos, link) in &links {
+            let start = pos.saturating_sub(350);
+            let end = (*pos + 350).min(html.len());
+            let mut safe_start = start;
+            while safe_start > 0 && !html.is_char_boundary(safe_start) {
+                safe_start -= 1;
+            }
+            let mut safe_end = end;
+            while safe_end < html.len() && !html.is_char_boundary(safe_end) {
+                safe_end += 1;
+            }
+            if html[safe_start..safe_end].contains("1.12.2") {
+                return Ok(link.clone());
+            }
+        }
+    }
+
+    Ok(links[0].1.clone())
+}
+
 async fn resolve_download_url(client: &Client, raw_url: &str) -> Result<String> {
     let url = raw_url.trim();
 
-    // Яндекс.Диск: получаем прямую ссылку через публичный API
+    if is_minecraft_inside_url(url) {
+        return resolve_minecraft_inside_url(client, url).await;
+    }
+
     if is_yandex_disk_url(url) {
         let api_resp: Value = client
             .get("https://cloud-api.yandex.net/v1/disk/public/resources/download")
@@ -70,7 +150,6 @@ async fn resolve_download_url(client: &Client, raw_url: &str) -> Result<String> 
         return Ok(href.to_string());
     }
 
-    // Dropbox: меняем dl=0 на dl=1 (или дописываем dl=1)
     if url.contains("dropbox.com") {
         if url.contains("dl=0") {
             return Ok(url.replace("dl=0", "dl=1"));
@@ -81,7 +160,6 @@ async fn resolve_download_url(client: &Client, raw_url: &str) -> Result<String> 
         }
     }
 
-    // Google Drive: обходим страницу предупреждения о проверке на вирусы
     if let Some(id) = extract_google_drive_id(url) {
         return Ok(format!(
             "https://drive.usercontent.google.com/download?id={id}&export=download&confirm=t"
@@ -91,13 +169,36 @@ async fn resolve_download_url(client: &Client, raw_url: &str) -> Result<String> 
     Ok(url.to_string())
 }
 
-fn is_valid_zip(path: &Path) -> Result<bool> {
-    let mut f = File::open(path)?;
-    let mut header = [0u8; 4];
-    if f.read_exact(&mut header).is_err() {
-        return Ok(false);
+pub fn remove_tl_mods(game_dir: &Path) -> Result<()> {
+    let mods_dir = game_dir.join("mods");
+    if !mods_dir.exists() {
+        return Ok(());
     }
-    Ok(&header[..2] == b"PK")
+
+    const TL_PATTERNS: &[&str] = &[
+        "tl-mod",
+        "tl_mod",
+        "tl-skin-cape",
+        "tl_skin_cape",
+        "tlskincape",
+    ];
+
+    for entry in WalkDir::new(&mods_dir)
+        .min_depth(1)
+        .max_depth(2)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let name_lower = entry.file_name().to_string_lossy().to_lowercase();
+        if TL_PATTERNS.iter().any(|pat| name_lower.contains(pat)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+
+    Ok(())
 }
 
 pub async fn download_and_install_pack(
@@ -112,10 +213,15 @@ pub async fn download_and_install_pack(
     let download_url = resolve_download_url(&client, build_url).await?;
 
     report(&progress, 2, "Скачивание сборки...");
-    let resp = client.get(&download_url).send().await?.error_for_status()?;
+    let mut req = client.get(&download_url);
+    if is_minecraft_inside_url(&download_url) {
+        req = req.header("Referer", "https://minecraft-inside.ru/");
+    }
+
+    let resp = req.send().await?.error_for_status()?;
     let total_size = resp.content_length().unwrap_or(0);
 
-    let archive_path = paths.temp.join("modpack.zip");
+    let archive_path = paths.temp.join("modpack.archive");
     let extract_dir = paths.temp.join("pack_extract");
     let _ = fs::remove_file(&archive_path);
     let _ = fs::remove_dir_all(&extract_dir);
@@ -146,17 +252,17 @@ pub async fn download_and_install_pack(
     file.flush().await?;
     drop(file);
 
-    if !is_valid_zip(&archive_path)? {
+    if detect_archive_format(&archive_path)?.is_none() {
         let _ = fs::remove_file(&archive_path);
         anyhow::bail!(
-            "По ссылке скачался не ZIP-архив (сервер вернул HTML-страницу или ссылка недействительна).\n\nСсылка:\n{download_url}"
+            "По ссылке скачался не ZIP/RAR-архив (сервер вернул HTML-страницу или ссылка недействительна).\n\nСсылка:\n{download_url}"
         );
     }
 
     report(&progress, 78, "Распаковка архива сборки...");
     let archive_clone = archive_path.clone();
     let extract_clone = extract_dir.clone();
-    tokio::task::spawn_blocking(move || extract_zip(&archive_clone, &extract_clone)).await??;
+    tokio::task::spawn_blocking(move || extract_archive(&archive_clone, &extract_clone)).await??;
 
     report(&progress, 88, "Поиск и установка файлов сборки...");
     let game_dir = paths.game.clone();
@@ -167,6 +273,7 @@ pub async fn download_and_install_pack(
 
         clean_game_dirs(&game_dir)?;
         copy_pack_contents(&pack_root, &game_dir, true)?;
+        remove_tl_mods(&game_dir)?;
         Ok(())
     })
     .await??;
