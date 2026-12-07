@@ -27,16 +27,31 @@ fn report(cb: &Option<ProgressCallback>, percent: u8, status: impl Into<String>)
     }
 }
 
-/// Удаляет старый .exe.old, оставшийся после прошлого обновления
+/// Удаляет старый .exe.old после обновления (с ожиданием завершения старого процесса)
 pub fn cleanup_old_binary() {
-    if let Ok(current_exe) = std::env::current_exe() {
-        let mut old_os = current_exe.as_os_str().to_os_string();
-        old_os.push(".old");
-        let old_exe = PathBuf::from(old_os);
-        if old_exe.exists() {
-            let _ = fs::remove_file(old_exe);
-        }
+    let Ok(current_exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut old_os = current_exe.as_os_str().to_os_string();
+    old_os.push(".old");
+    let old_exe = PathBuf::from(old_os);
+
+    if !old_exe.exists() {
+        return;
     }
+
+    if fs::remove_file(&old_exe).is_ok() {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(250));
+            if !old_exe.exists() || fs::remove_file(&old_exe).is_ok() {
+                break;
+            }
+        }
+    });
 }
 
 fn parse_version(tag: &str) -> (u32, u32, u32) {
