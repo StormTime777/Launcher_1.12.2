@@ -3,6 +3,8 @@
 Лёгкий автономный лаунчер для **Minecraft 1.12.2 Forge**, написанный на **Rust**.  
 Весит ~6 МБ, не требует предустановленной Java или .NET и сам разворачивает всё необходимое для запуска сборок.
 
+> **Примечание:** код проекта написан с помощью **Gemini Neon**.
+
 ## Возможности
 
 - **Полная автоустановка** — сам скачивает и проверяет встроенную **Java 8 x64 (Adoptium)**, клиент **Minecraft 1.12.2**, **Forge 14.23.5.2860**, библиотеки и ассеты.
@@ -33,6 +35,6 @@
 Требуется установленный [Rust](https://rustup.rs/) (toolchain MSVC для Windows).
 
 ```bash
-git clone [https://github.com/USERNAME/REPO_NAME.git](https://github.com/USERNAME/REPO_NAME.git)
-cd REPO_NAME
+git clone [https://github.com/StormTime777/Launcher_1.12.2.git](https://github.com/StormTime777/Launcher_1.12.2.git)
+cd Launcher_1.12.2
 cargo build --release
