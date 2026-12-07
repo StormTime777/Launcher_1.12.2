@@ -1,0 +1,283 @@
+use crate::installer::{build_http_client, extract_zip, ProgressCallback, ProgressUpdate};
+use crate::settings::LauncherPaths;
+use anyhow::{Context, Result};
+use futures_util::StreamExt;
+use reqwest::Client;
+use serde_json::Value;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt;
+use walkdir::WalkDir;
+
+fn report(cb: &Option<ProgressCallback>, percent: u8, status: impl Into<String>) {
+    if let Some(f) = cb {
+        f(ProgressUpdate {
+            percent: percent.min(100),
+            status: status.into(),
+        });
+    }
+}
+
+fn is_yandex_disk_url(url: &str) -> bool {
+    url.contains("disk.yandex.") || url.contains("yadi.sk")
+}
+
+fn extract_google_drive_id(url: &str) -> Option<&str> {
+    if let Some(rest) = url.split("drive.google.com/file/d/").nth(1) {
+        let id = rest.split(['/', '?', '&']).next()?;
+        if !id.is_empty() {
+            return Some(id);
+        }
+    }
+
+    if url.contains("drive.google.com") || url.contains("docs.google.com") {
+        if let Some(query) = url.split('?').nth(1) {
+            for pair in query.split('&') {
+                if let Some(id) = pair.strip_prefix("id=") {
+                    if !id.is_empty() {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+async fn resolve_download_url(client: &Client, raw_url: &str) -> Result<String> {
+    let url = raw_url.trim();
+
+    // Яндекс.Диск: получаем прямую ссылку через публичный API
+    if is_yandex_disk_url(url) {
+        let api_resp: Value = client
+            .get("https://cloud-api.yandex.net/v1/disk/public/resources/download")
+            .query(&[("public_key", url)])
+            .send()
+            .await
+            .context("Не удалось обратиться к API Яндекс.Диска")?
+            .error_for_status()
+            .context("Яндекс.Диск отклонил ссылку (проверь, что файл открыт по ссылке)")?
+            .json()
+            .await
+            .context("Некорректный ответ API Яндекс.Диска")?;
+
+        let href = api_resp["href"]
+            .as_str()
+            .context("В ответе Яндекс.Диска отсутствует прямая ссылка на скачивание")?;
+
+        return Ok(href.to_string());
+    }
+
+    // Dropbox: меняем dl=0 на dl=1 (или дописываем dl=1)
+    if url.contains("dropbox.com") {
+        if url.contains("dl=0") {
+            return Ok(url.replace("dl=0", "dl=1"));
+        }
+        if !url.contains("dl=1") {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            return Ok(format!("{url}{sep}dl=1"));
+        }
+    }
+
+    // Google Drive: обходим страницу предупреждения о проверке на вирусы
+    if let Some(id) = extract_google_drive_id(url) {
+        return Ok(format!(
+            "https://drive.usercontent.google.com/download?id={id}&export=download&confirm=t"
+        ));
+    }
+
+    Ok(url.to_string())
+}
+
+fn is_valid_zip(path: &Path) -> Result<bool> {
+    let mut f = File::open(path)?;
+    let mut header = [0u8; 4];
+    if f.read_exact(&mut header).is_err() {
+        return Ok(false);
+    }
+    Ok(&header[..2] == b"PK")
+}
+
+pub async fn download_and_install_pack(
+    paths: &LauncherPaths,
+    build_url: &str,
+    _force_update: bool,
+    progress: Option<ProgressCallback>,
+) -> Result<()> {
+    report(&progress, 0, "Получение ссылки на сборку...");
+
+    let client = build_http_client()?;
+    let download_url = resolve_download_url(&client, build_url).await?;
+
+    report(&progress, 2, "Скачивание сборки...");
+    let resp = client.get(&download_url).send().await?.error_for_status()?;
+    let total_size = resp.content_length().unwrap_or(0);
+
+    let archive_path = paths.temp.join("modpack.zip");
+    let extract_dir = paths.temp.join("pack_extract");
+    let _ = fs::remove_file(&archive_path);
+    let _ = fs::remove_dir_all(&extract_dir);
+
+    let mut stream = resp.bytes_stream();
+    let mut file = tokio::fs::File::create(&archive_path).await?;
+    let mut downloaded: u64 = 0;
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        file.write_all(&bytes).await?;
+        downloaded += bytes.len() as u64;
+
+        if total_size > 0 {
+            let pct = (2 + (downloaded * 73) / total_size).min(75) as u8;
+            let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+            let mb_total = total_size as f64 / (1024.0 * 1024.0);
+            report(
+                &progress,
+                pct,
+                format!("Скачивание сборки: {mb_done:.1} / {mb_total:.1} МБ"),
+            );
+        } else {
+            let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+            report(&progress, 40, format!("Скачивание сборки: {mb_done:.1} МБ"));
+        }
+    }
+    file.flush().await?;
+    drop(file);
+
+    if !is_valid_zip(&archive_path)? {
+        let _ = fs::remove_file(&archive_path);
+        anyhow::bail!(
+            "По ссылке скачался не ZIP-архив (сервер вернул HTML-страницу или ссылка недействительна).\n\nСсылка:\n{download_url}"
+        );
+    }
+
+    report(&progress, 78, "Распаковка архива сборки...");
+    let archive_clone = archive_path.clone();
+    let extract_clone = extract_dir.clone();
+    tokio::task::spawn_blocking(move || extract_zip(&archive_clone, &extract_clone)).await??;
+
+    report(&progress, 88, "Поиск и установка файлов сборки...");
+    let game_dir = paths.game.clone();
+    let extract_for_copy = extract_dir.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let pack_root = find_pack_root(&extract_for_copy);
+
+        clean_game_dirs(&game_dir)?;
+        copy_pack_contents(&pack_root, &game_dir, true)?;
+        Ok(())
+    })
+    .await??;
+
+    let _ = fs::remove_file(&archive_path);
+    let _ = fs::remove_dir_all(&extract_dir);
+
+    report(&progress, 100, "Сборка установлена.");
+    Ok(())
+}
+
+fn clean_game_dirs(game_dir: &Path) -> Result<()> {
+    const KEEP_DIRS: &[&str] = &["assets", "libraries", "natives", "versions"];
+
+    if !game_dir.exists() {
+        return Ok(());
+    }
+
+    for entry in fs::read_dir(game_dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !KEEP_DIRS.iter().any(|k| name_str.eq_ignore_ascii_case(k)) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn find_pack_root(extract_dir: &Path) -> PathBuf {
+    let mut mc_dirs: Vec<(usize, PathBuf)> = WalkDir::new(extract_dir)
+        .min_depth(1)
+        .max_depth(5)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_dir())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy();
+            name.eq_ignore_ascii_case(".minecraft") || name.eq_ignore_ascii_case("minecraft")
+        })
+        .map(|e| (e.depth(), e.into_path()))
+        .collect();
+
+    mc_dirs.sort_by_key(|(depth, _)| *depth);
+    if let Some((_, path)) = mc_dirs.into_iter().next() {
+        return path;
+    }
+
+    const MARKERS: &[&str] = &[
+        "mods",
+        "config",
+        "saves",
+        "resourcepacks",
+        "shaderpacks",
+        "scripts",
+        "options.txt",
+        "servers.dat",
+    ];
+
+    let mut marker_parents: Vec<(usize, PathBuf)> = WalkDir::new(extract_dir)
+        .min_depth(1)
+        .max_depth(5)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy();
+            MARKERS.iter().any(|m| name.eq_ignore_ascii_case(m))
+        })
+        .filter_map(|e| e.path().parent().map(|p| (e.depth(), p.to_path_buf())))
+        .collect();
+
+    marker_parents.sort_by_key(|(depth, _)| *depth);
+    if let Some((_, path)) = marker_parents.into_iter().next() {
+        return path;
+    }
+
+    if let Ok(entries) = fs::read_dir(extract_dir) {
+        let items: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        if items.len() == 1 && items[0].is_dir() {
+            return items[0].clone();
+        }
+    }
+
+    extract_dir.to_path_buf()
+}
+
+fn copy_pack_contents(src: &Path, dst: &Path, is_root: bool) -> Result<()> {
+    const PROTECTED_ROOT_DIRS: &[&str] = &["versions", "libraries", "assets", "natives", "runtime"];
+
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        let src_path = entry.path();
+        let dst_path = dst.join(&file_name);
+
+        if entry.file_type()?.is_dir() {
+            if is_root
+                && PROTECTED_ROOT_DIRS
+                    .iter()
+                    .any(|p| name_str.eq_ignore_ascii_case(p))
+            {
+                continue;
+            }
+            copy_pack_contents(&src_path, &dst_path, false)?;
+        } else {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
