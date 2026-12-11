@@ -8,11 +8,24 @@ use eframe::egui::{self, Color32, RichText, Rounding, Vec2};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use sysinfo::System;
 
 const SETTINGS_SIZE: Vec2 = Vec2::new(554.0, 647.0);
 const PROGRESS_SIZE: Vec2 = Vec2::new(420.0, 162.0);
 const TITLEBAR_HEIGHT: f32 = 32.0;
+
+const JVM_PRESETS: &[(&str, &str)] = &[
+    ("Стандарт", ""),
+    (
+        "G1GC (сборки)",
+        "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=50 -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=8M -XX:G1ReservePercent=20",
+    ),
+    (
+        "Слабый ПК",
+        "-XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+UseStringDeduplication -Dfml.readTimeout=120",
+    ),
+];
 
 pub fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -35,6 +48,70 @@ fn load_icon_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<eg
     let size = [img.width() as usize, img.height() as usize];
     let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
     Some(ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
+}
+
+fn create_steve_head_image() -> egui::ColorImage {
+    let skin = Color32::from_rgb(183, 130, 100);
+    let hair = Color32::from_rgb(47, 32, 19);
+    let eye_w = Color32::from_rgb(255, 255, 255);
+    let eye_b = Color32::from_rgb(65, 55, 135);
+    let nose = Color32::from_rgb(148, 96, 72);
+    let mouth = Color32::from_rgb(112, 66, 52);
+
+    let pixels = [
+        hair, hair, hair, hair, hair, hair, hair, hair,
+        hair, hair, hair, hair, hair, hair, hair, hair,
+        hair, skin, skin, skin, skin, skin, skin, hair,
+        skin, skin, skin, skin, skin, skin, skin, skin,
+        skin, eye_w, eye_b, skin, skin, eye_b, eye_w, skin,
+        skin, skin, skin, nose, nose, skin, skin, skin,
+        skin, skin, mouth, skin, skin, mouth, skin, skin,
+        skin, skin, mouth, mouth, mouth, mouth, skin, skin,
+    ];
+    egui::ColorImage {
+        size: [8, 8],
+        pixels: pixels.to_vec(),
+    }
+}
+
+fn fetch_ely_head_image(username: &str) -> Option<egui::ColorImage> {
+    let url = format!("https://skinsystem.ely.by/skins/{}.png", username.trim());
+    let rt = tokio::runtime::Runtime::new().ok()?;
+    let bytes = rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .build()
+            .ok()?;
+        let resp = client.get(&url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.bytes().await.ok()
+    })?;
+
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    if img.width() < 64 || img.height() < 32 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(64);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let base = img.get_pixel(8 + x, 8 + y).0;
+            let hat = img.get_pixel(40 + x, 8 + y).0;
+            let a = hat[3] as u32;
+            let inv = 255 - a;
+            let r = ((hat[0] as u32 * a + base[0] as u32 * inv) / 255) as u8;
+            let g = ((hat[1] as u32 * a + base[1] as u32 * inv) / 255) as u8;
+            let b = ((hat[2] as u32 * a + base[2] as u32 * inv) / 255) as u8;
+            out.push(Color32::from_rgba_unmultiplied(r, g, b, 255));
+        }
+    }
+
+    Some(egui::ColorImage {
+        size: [8, 8],
+        pixels: out,
+    })
 }
 
 fn open_folder(path: &Path) {
@@ -104,6 +181,53 @@ fn titlebar_button(
         }
     }
     response
+}
+
+fn archive_pick_button(ui: &mut egui::Ui, size: Vec2, theme: &Theme) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if response.is_pointer_button_down_on() {
+            theme.accent
+        } else if response.hovered() {
+            theme.hover
+        } else {
+            theme.panel
+        };
+
+        let icon_color = if response.is_pointer_button_down_on() {
+            theme.accent_text
+        } else if response.hovered() {
+            theme.fg
+        } else {
+            theme.secondary
+        };
+
+        let painter = ui.painter();
+        painter.rect_filled(rect, Rounding::same(4.0), bg);
+        painter.rect_stroke(
+            rect,
+            Rounding::same(4.0),
+            egui::Stroke::new(1.0_f32, theme.border),
+        );
+
+        let c = rect.center();
+        let box_rect = egui::Rect::from_center_size(c, Vec2::new(14.0, 13.0));
+        painter.rect_stroke(
+            box_rect,
+            Rounding::same(2.0),
+            egui::Stroke::new(1.4_f32, icon_color),
+        );
+        painter.line_segment(
+            [egui::Pos2::new(c.x - 7.0, c.y - 2.0), egui::Pos2::new(c.x + 7.0, c.y - 2.0)],
+            egui::Stroke::new(1.2_f32, icon_color),
+        );
+        painter.rect_filled(
+            egui::Rect::from_center_size(egui::Pos2::new(c.x, c.y + 2.0), Vec2::new(3.0, 4.0)),
+            Rounding::ZERO,
+            icon_color,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn folder_button(ui: &mut egui::Ui, size: Vec2, theme: &Theme) -> egui::Response {
@@ -249,6 +373,11 @@ enum Screen {
     },
 }
 
+struct HeadFetchResult {
+    query_key: String,
+    image: Option<egui::ColorImage>,
+}
+
 pub struct LauncherApp {
     paths: LauncherPaths,
     settings: LauncherSettings,
@@ -261,6 +390,11 @@ pub struct LauncherApp {
     icon_white: Option<egui::TextureHandle>,
     icon_black: Option<egui::TextureHandle>,
     icons_loaded: bool,
+    steve_head_tex: Option<egui::TextureHandle>,
+    custom_head_tex: Option<egui::TextureHandle>,
+    last_head_query: String,
+    pending_head_query: Option<(String, Instant)>,
+    head_rx: Option<Receiver<HeadFetchResult>>,
     screen: Screen,
 }
 
@@ -282,6 +416,18 @@ impl LauncherApp {
             let _ = upd_tx.send(found);
         });
 
+        let initial_query = if settings.use_ely_by {
+            settings.username.trim().to_string()
+        } else {
+            String::new()
+        };
+
+        let pending_head_query = if !initial_query.is_empty() {
+            Some((initial_query.clone(), Instant::now() - Duration::from_secs(1)))
+        } else {
+            None
+        };
+
         Self {
             paths,
             settings,
@@ -294,7 +440,75 @@ impl LauncherApp {
             icon_white: None,
             icon_black: None,
             icons_loaded: false,
+            steve_head_tex: None,
+            custom_head_tex: None,
+            last_head_query: initial_query,
+            pending_head_query,
+            head_rx: None,
             screen: Screen::Settings,
+        }
+    }
+
+    fn update_skin_head(&mut self, ctx: &egui::Context) {
+        if self.steve_head_tex.is_none() {
+            self.steve_head_tex = Some(ctx.load_texture(
+                "steve_head",
+                create_steve_head_image(),
+                egui::TextureOptions::NEAREST,
+            ));
+        }
+
+        if let Some(rx) = &self.head_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.head_rx = None;
+                let current_key = if self.settings.use_ely_by {
+                    self.settings.username.trim()
+                } else {
+                    ""
+                };
+                if res.query_key.eq_ignore_ascii_case(current_key) {
+                    self.custom_head_tex = res.image.map(|img| {
+                        ctx.load_texture("ely_head", img, egui::TextureOptions::NEAREST)
+                    });
+                }
+            }
+        }
+
+        let desired_key = if self.settings.use_ely_by {
+            self.settings.username.trim().to_string()
+        } else {
+            String::new()
+        };
+
+        if !desired_key.eq_ignore_ascii_case(&self.last_head_query) {
+            self.last_head_query = desired_key.clone();
+            if desired_key.is_empty() {
+                self.custom_head_tex = None;
+                self.pending_head_query = None;
+            } else {
+                self.pending_head_query = Some((desired_key, Instant::now()));
+            }
+        }
+
+        if let Some((query, changed_at)) = &self.pending_head_query {
+            let elapsed = changed_at.elapsed();
+            if elapsed >= Duration::from_millis(450) {
+                let q = query.clone();
+                self.pending_head_query = None;
+                let (tx, rx) = mpsc::channel::<HeadFetchResult>();
+                let ctx_clone = ctx.clone();
+                std::thread::spawn(move || {
+                    let image = fetch_ely_head_image(&q);
+                    let _ = tx.send(HeadFetchResult {
+                        query_key: q,
+                        image,
+                    });
+                    ctx_clone.request_repaint();
+                });
+                self.head_rx = Some(rx);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(450) - elapsed);
+            }
         }
     }
 
@@ -322,7 +536,7 @@ impl LauncherApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
 
-                ui.allocate_ui_at_rect(bar_rect, |ui| {
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.add_space(12.0);
@@ -344,11 +558,7 @@ impl LauncherApp {
                             ui.add_space(8.0);
                         }
 
-                        ui.label(
-                            RichText::new("Launcher")
-                                .size(12.5)
-                                .color(theme.title),
-                        );
+                        ui.label(RichText::new("Launcher").size(12.5).color(theme.title));
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
@@ -420,7 +630,7 @@ impl LauncherApp {
 
     fn start_launch(&mut self, ctx: &egui::Context) {
         self.settings.username = self.settings.username.trim().to_string();
-        self.settings.build_url = self.settings.build_url.trim().to_string();
+        self.settings.build_url = self.settings.build_url.trim().trim_matches('"').to_string();
         self.settings.java_args = self.settings.java_args.trim().to_string();
         self.settings.theme = self.theme_mode.id().to_string();
 
@@ -479,7 +689,12 @@ impl LauncherApp {
                     paths.save_settings(&settings)?;
                 }
 
-                ensure_optifine(&paths, Some(cb)).await?;
+                ensure_optifine(&paths, Some(cb.clone())).await?;
+
+                cb(ProgressUpdate {
+                    percent: 100,
+                    status: "Запуск Minecraft...".to_string(),
+                });
 
                 launch_minecraft(
                     &paths,
@@ -519,6 +734,8 @@ impl eframe::App for LauncherApp {
             self.icon_black = load_icon_texture(ctx, "launcher_icon_black", crate::ICON_BLACK_BYTES);
             self.icons_loaded = true;
         }
+
+        self.update_skin_head(ctx);
 
         if let Some(rx) = &self.update_check_rx {
             if let Ok(result) = rx.try_recv() {
@@ -618,28 +835,72 @@ impl eframe::App for LauncherApp {
                             .color(theme.secondary),
                     );
                     ui.add_space(4.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.username)
-                            .desired_width(f32::INFINITY)
-                            .margin(egui::Margin::symmetric(10.0, 8.0))
-                            .vertical_align(egui::Align::Center)
-                            .font(egui::FontId::proportional(14.0)),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let avatar_size = Vec2::new(34.0, 34.0);
+                        let (avatar_rect, avatar_resp) =
+                            ui.allocate_exact_size(avatar_size, egui::Sense::hover());
+
+                        if ui.is_rect_visible(avatar_rect) {
+                            let painter = ui.painter();
+                            painter.rect_filled(avatar_rect, Rounding::same(4.0), theme.panel);
+                            painter.rect_stroke(
+                                avatar_rect,
+                                Rounding::same(4.0),
+                                egui::Stroke::new(1.0_f32, theme.border),
+                            );
+
+                            let tex = if self.settings.use_ely_by {
+                                self.custom_head_tex
+                                    .as_ref()
+                                    .or(self.steve_head_tex.as_ref())
+                            } else {
+                                self.steve_head_tex.as_ref()
+                            };
+
+                            if let Some(tex) = tex {
+                                let img_rect = egui::Rect::from_center_size(
+                                    avatar_rect.center(),
+                                    Vec2::splat(24.0),
+                                );
+                                egui::Image::new(tex).paint_at(ui, img_rect);
+                            }
+                        }
+
+                        let avatar_hint = if self.settings.use_ely_by && self.custom_head_tex.is_some()
+                        {
+                            "Скин Ely.by"
+                        } else {
+                            "Стандартный скин"
+                        };
+                        avatar_resp.on_hover_text(avatar_hint);
+
+                        let text_margin = egui::Margin::symmetric(10.0, 8.0);
+                        let input_width =
+                            (ui.available_width() - text_margin.sum().x).max(100.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.username)
+                                .desired_width(input_width)
+                                .margin(text_margin)
+                                .vertical_align(egui::Align::Center)
+                                .font(egui::FontId::proportional(14.0)),
+                        );
+                    });
 
                     ui.add_space(16.0);
                     ui.label(
-                        RichText::new("ССЫЛКА НА СБОРКУ")
+                        RichText::new("ССЫЛКА НА СБОРКУ ИЛИ ЛОКАЛЬНЫЙ АРХИВ")
                             .size(11.0)
                             .strong()
                             .color(theme.secondary),
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         let btn_size = Vec2::new(34.0, 34.0);
                         let text_margin = egui::Margin::symmetric(10.0, 8.0);
                         let input_width =
-                            (ui.available_width() - btn_size.x - 8.0 - text_margin.sum().x)
+                            (ui.available_width() - btn_size.x * 2.0 - 12.0 - text_margin.sum().x)
                                 .max(100.0);
 
                         ui.add(
@@ -647,8 +908,21 @@ impl eframe::App for LauncherApp {
                                 .desired_width(input_width)
                                 .margin(text_margin)
                                 .vertical_align(egui::Align::Center)
+                                .hint_text("Ссылка или путь к .zip / .rar файлу")
                                 .font(egui::FontId::proportional(13.5)),
                         );
+
+                        if archive_pick_button(ui, btn_size, &theme)
+                            .on_hover_text("Выбрать локальный .zip / .rar архив")
+                            .clicked()
+                        {
+                            if let Some(file) = rfd::FileDialog::new()
+                                .add_filter("Архив сборки", &["zip", "rar"])
+                                .pick_file()
+                            {
+                                self.settings.build_url = file.to_string_lossy().to_string();
+                            }
+                        }
 
                         if folder_button(ui, btn_size, &theme)
                             .on_hover_text("Открыть папку game")
@@ -659,12 +933,47 @@ impl eframe::App for LauncherApp {
                     });
 
                     ui.add_space(16.0);
-                    ui.label(
-                        RichText::new("АРГУМЕНТЫ JAVA")
-                            .size(11.0)
-                            .strong()
-                            .color(theme.secondary),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("АРГУМЕНТЫ JAVA")
+                                .size(11.0)
+                                .strong()
+                                .color(theme.secondary),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (label, args) in JVM_PRESETS.iter().rev() {
+                                let is_active = self.settings.java_args.trim() == *args;
+                                let fill = if is_active {
+                                    theme.accent
+                                } else {
+                                    theme.panel
+                                };
+                                let text_col = if is_active {
+                                    theme.accent_text
+                                } else {
+                                    theme.secondary
+                                };
+
+                                let btn = egui::Button::new(
+                                    RichText::new(*label).size(10.5).color(text_col),
+                                )
+                                .fill(fill)
+                                .stroke(egui::Stroke::new(1.0_f32, theme.border))
+                                .rounding(Rounding::same(3.0))
+                                .min_size(Vec2::new(0.0, 18.0));
+
+                                if ui
+                                    .add(btn)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.settings.java_args = (*args).to_string();
+                                }
+                            }
+                        });
+                    });
                     ui.add_space(4.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.settings.java_args)

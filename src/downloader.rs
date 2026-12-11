@@ -97,11 +97,11 @@ async fn resolve_minecraft_inside_url(client: &Client, url: &str) -> Result<Stri
     let links = extract_mc_inside_download_links(&html);
     if links.is_empty() {
         anyhow::bail!(
-            "На странице Minecraft Inside не найдена ссылка для скачивания архива.\nПопробуй скопировать прямую ссылку вида https://minecraft-inside.ru/download/..."
+            "На странице Minecraft Inside не найдена ссылка для скачивания архива.
+Попробуй скопировать прямую ссылку вида https://minecraft-inside.ru/download/..."
         );
     }
 
-    // Если на странице несколько версий, ищем ту, рядом с которой в HTML указано "1.12.2"
     if links.len() > 1 {
         for (pos, link) in &links {
             let start = pos.saturating_sub(350);
@@ -207,55 +207,70 @@ pub async fn download_and_install_pack(
     _force_update: bool,
     progress: Option<ProgressCallback>,
 ) -> Result<()> {
-    report(&progress, 0, "Получение ссылки на сборку...");
-
-    let client = build_http_client()?;
-    let download_url = resolve_download_url(&client, build_url).await?;
-
-    report(&progress, 2, "Скачивание сборки...");
-    let mut req = client.get(&download_url);
-    if is_minecraft_inside_url(&download_url) {
-        req = req.header("Referer", "https://minecraft-inside.ru/");
-    }
-
-    let resp = req.send().await?.error_for_status()?;
-    let total_size = resp.content_length().unwrap_or(0);
+    let trimmed_source = build_url.trim().trim_matches('"');
+    let local_candidate = Path::new(trimmed_source);
 
     let archive_path = paths.temp.join("modpack.archive");
     let extract_dir = paths.temp.join("pack_extract");
     let _ = fs::remove_file(&archive_path);
     let _ = fs::remove_dir_all(&extract_dir);
 
-    let mut stream = resp.bytes_stream();
-    let mut file = tokio::fs::File::create(&archive_path).await?;
-    let mut downloaded: u64 = 0;
+    let source_label = if local_candidate.is_file() {
+        report(&progress, 15, "Копирование локального архива сборки...");
+        let src = local_candidate.to_path_buf();
+        let dst = archive_path.clone();
+        tokio::task::spawn_blocking(move || fs::copy(&src, &dst)).await??;
+        trimmed_source.to_string()
+    } else {
+        report(&progress, 0, "Получение ссылки на сборку...");
 
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk?;
-        file.write_all(&bytes).await?;
-        downloaded += bytes.len() as u64;
+        let client = build_http_client()?;
+        let download_url = resolve_download_url(&client, trimmed_source).await?;
 
-        if total_size > 0 {
-            let pct = (2 + (downloaded * 73) / total_size).min(75) as u8;
-            let mb_done = downloaded as f64 / (1024.0 * 1024.0);
-            let mb_total = total_size as f64 / (1024.0 * 1024.0);
-            report(
-                &progress,
-                pct,
-                format!("Скачивание сборки: {mb_done:.1} / {mb_total:.1} МБ"),
-            );
-        } else {
-            let mb_done = downloaded as f64 / (1024.0 * 1024.0);
-            report(&progress, 40, format!("Скачивание сборки: {mb_done:.1} МБ"));
+        report(&progress, 2, "Скачивание сборки...");
+        let mut req = client.get(&download_url);
+        if is_minecraft_inside_url(&download_url) {
+            req = req.header("Referer", "https://minecraft-inside.ru/");
         }
-    }
-    file.flush().await?;
-    drop(file);
+
+        let resp = req.send().await?.error_for_status()?;
+        let total_size = resp.content_length().unwrap_or(0);
+
+        let mut stream = resp.bytes_stream();
+        let mut file = tokio::fs::File::create(&archive_path).await?;
+        let mut downloaded: u64 = 0;
+
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            file.write_all(&bytes).await?;
+            downloaded += bytes.len() as u64;
+
+            if total_size > 0 {
+                let pct = (2 + (downloaded * 73) / total_size).min(75) as u8;
+                let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+                let mb_total = total_size as f64 / (1024.0 * 1024.0);
+                report(
+                    &progress,
+                    pct,
+                    format!("Скачивание сборки: {mb_done:.1} / {mb_total:.1} МБ"),
+                );
+            } else {
+                let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+                report(&progress, 40, format!("Скачивание сборки: {mb_done:.1} МБ"));
+            }
+        }
+        file.flush().await?;
+        drop(file);
+        download_url
+    };
 
     if detect_archive_format(&archive_path)?.is_none() {
         let _ = fs::remove_file(&archive_path);
         anyhow::bail!(
-            "По ссылке скачался не ZIP/RAR-архив (сервер вернул HTML-страницу или ссылка недействительна).\n\nСсылка:\n{download_url}"
+            "Файл или ссылка не является ZIP/RAR-архивом (сервер вернул HTML-страницу или файл повреждён).
+
+Источник:
+{source_label}"
         );
     }
 

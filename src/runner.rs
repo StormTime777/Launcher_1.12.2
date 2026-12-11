@@ -9,7 +9,7 @@ use md5::{Digest, Md5};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
 
@@ -34,7 +34,8 @@ pub fn launch_minecraft(
         anyhow::bail!("Ник не может быть пустым.");
     }
     if !paths.java_exe.exists() {
-        anyhow::bail!("Не найдена встроенная Java 8:\n{}", paths.java_exe.display());
+        anyhow::bail!("Не найдена встроенная Java 8:
+{}", paths.java_exe.display());
     }
 
     let ram_gb = ram_gb.clamp(1, 32);
@@ -148,10 +149,145 @@ pub fn launch_minecraft(
     paths.write_log(&format!(
         "Запуск Minecraft... Main: {main_class}, RAM: {ram_gb}G, Ely.by: {use_ely_by}"
     ));
-    let child = cmd.spawn().context("Не удалось запустить Java")?;
+    let launch_time = std::time::SystemTime::now();
+    let mut child = cmd.spawn().context("Не удалось запустить Java")?;
     paths.write_log(&format!("Minecraft запущен. PID: {}", child.id()));
 
+    for _ in 0..80 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                let report_text = diagnose_crash(&paths.game, launch_time, status.code());
+                paths.write_log(&format!("Обнаружен сбой при запуске:
+{report_text}"));
+                anyhow::bail!("{report_text}");
+            }
+            break;
+        }
+    }
+
     Ok(())
+}
+
+fn diagnose_crash(
+    game_dir: &Path,
+    since: std::time::SystemTime,
+    exit_code: Option<i32>,
+) -> String {
+    let code_str = exit_code
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "неизвестен".to_string());
+
+    if let Some((report_path, content)) = find_recent_crash_report(game_dir, since) {
+        let summary = summarize_crash_text(&content);
+        return format!(
+            "Minecraft аварийно завершился на старте (код {code_str}).
+
+{summary}
+
+Полный отчёт:
+{}",
+            report_path.display()
+        );
+    }
+
+    let latest_log = game_dir.join("logs").join("latest.log");
+    if let Ok(text) = fs::read_to_string(&latest_log) {
+        let lower = text.to_lowercase();
+        if lower.contains("outofmemoryerror") {
+            return format!(
+                "Minecraft завершился из-за нехватки оперативной памяти (код {code_str}). Увеличь объём ОЗУ в настройках."
+            );
+        }
+        let tail: Vec<&str> = text.lines().rev().take(8).collect();
+        if !tail.is_empty() {
+            let joined: Vec<&str> = tail.into_iter().rev().collect();
+            return format!(
+                "Minecraft завершился сразу после запуска (код {code_str}).
+
+Последние строки latest.log:
+{}",
+                joined.join("
+")
+            );
+        }
+    }
+
+    format!("Процесс Minecraft завершился сразу после запуска (код выхода: {code_str}).")
+}
+
+fn find_recent_crash_report(
+    game_dir: &Path,
+    since: std::time::SystemTime,
+) -> Option<(PathBuf, String)> {
+    let crash_dir = game_dir.join("crash-reports");
+    let entries = fs::read_dir(crash_dir).ok()?;
+    let threshold = since
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(since);
+
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("txt") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if modified >= threshold {
+            if newest.as_ref().map_or(true, |(prev_t, _)| modified > *prev_t) {
+                newest = Some((modified, path));
+            }
+        }
+    }
+
+    let (_, path) = newest?;
+    let content = fs::read_to_string(&path).ok()?;
+    Some((path, content))
+}
+
+fn summarize_crash_text(content: &str) -> String {
+    let lower = content.to_lowercase();
+    if lower.contains("outofmemoryerror") {
+        return "Причина: нехватка оперативной памяти (OutOfMemoryError). Попробуй выделить больше ОЗУ."
+            .to_string();
+    }
+
+    let mut description = None;
+    let mut caused_by = None;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if description.is_none() {
+            if let Some(rest) = trimmed.strip_prefix("Description:") {
+                description = Some(rest.trim().to_string());
+            }
+        }
+        if caused_by.is_none()
+            && (trimmed.starts_with("Caused by:")
+                || trimmed.contains("MissingModsException")
+                || trimmed.contains("LoaderExceptionModCrash"))
+        {
+            caused_by = Some(trimmed.to_string());
+        }
+    }
+
+    let mut out = Vec::new();
+    if let Some(desc) = description {
+        out.push(format!("Причина: {desc}"));
+    }
+    if let Some(cause) = caused_by {
+        out.push(format!("Детали: {cause}"));
+    }
+    if out.is_empty() {
+        out.push("Причина: ошибка инициализации модов или Forge.".to_string());
+    }
+    out.join("
+")
 }
 
 fn build_classpath(paths: &LauncherPaths, libraries: &[Value]) -> Result<Vec<String>> {
@@ -180,7 +316,8 @@ fn build_classpath(paths: &LauncherPaths, libraries: &[Value]) -> Result<Vec<Str
             .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
 
         if !full_path.exists() {
-            anyhow::bail!("Не найдена библиотека:\n{}", full_path.display());
+            anyhow::bail!("Не найдена библиотека:
+{}", full_path.display());
         }
 
         let full_str = full_path.to_string_lossy().to_string();
