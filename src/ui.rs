@@ -1,7 +1,7 @@
 use crate::downloader::download_and_install_pack;
 use crate::installer::{ensure_optifine, install_minecraft, ProgressUpdate};
 use crate::runner::launch_minecraft;
-use crate::settings::{LauncherPaths, LauncherSettings};
+use crate::settings::{LauncherPaths, LauncherSettings, RamRecommendation};
 use crate::ui_themes::{Theme, ThemeMode};
 use crate::updater::{check_for_update, download_and_apply_update, UpdateInfo, CURRENT_VERSION};
 use eframe::egui::{self, Color32, RichText, Rounding, Vec2};
@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sysinfo::System;
 
-const SETTINGS_SIZE: Vec2 = Vec2::new(554.0, 647.0);
+const SETTINGS_SIZE: Vec2 = Vec2::new(554.0, 675.0);
 const PROGRESS_SIZE: Vec2 = Vec2::new(420.0, 162.0);
 const TITLEBAR_HEIGHT: f32 = 32.0;
 
 const JVM_PRESETS: &[(&str, &str)] = &[
-    ("Стандарт", ""),
+    ("Дефолт", ""),
     (
         "G1GC (сборки)",
         "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=50 -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=8M -XX:G1ReservePercent=20",
@@ -384,6 +384,7 @@ pub struct LauncherApp {
     theme_mode: ThemeMode,
     force_update: bool,
     max_system_ram: u32,
+    ram_rec: RamRecommendation,
     warning: Option<String>,
     available_update: Option<UpdateInfo>,
     update_check_rx: Option<Receiver<Option<UpdateInfo>>>,
@@ -403,8 +404,12 @@ impl LauncherApp {
         let mut sys = System::new();
         sys.refresh_memory();
         let total_gb = ((sys.total_memory() / (1024 * 1024 * 1024)) as u32).clamp(1, 32);
+        let ram_rec = paths.recommend_ram(total_gb);
 
         let mut settings = settings;
+        if settings.auto_ram {
+            settings.ram_gb = ram_rec.recommended_gb;
+        }
         settings.ram_gb = settings.ram_gb.clamp(1, total_gb);
         let theme_mode = ThemeMode::from_id(&settings.theme);
 
@@ -434,6 +439,7 @@ impl LauncherApp {
             theme_mode,
             force_update: false,
             max_system_ram: total_gb,
+            ram_rec,
             warning: None,
             available_update: None,
             update_check_rx: Some(upd_rx),
@@ -640,6 +646,11 @@ impl LauncherApp {
         }
         self.warning = None;
 
+        if self.settings.auto_ram {
+            self.ram_rec = self.paths.recommend_ram(self.max_system_ram);
+            self.settings.ram_gb = self.ram_rec.recommended_gb;
+        }
+
         if let Err(e) = self.paths.save_settings(&self.settings) {
             self.warning = Some(format!("Ошибка сохранения настроек: {e}"));
             return;
@@ -649,6 +660,7 @@ impl LauncherApp {
         let paths = self.paths.clone();
         let mut settings = self.settings.clone();
         let force_update = self.force_update;
+        let max_system_ram = self.max_system_ram;
         let ctx_clone = ctx.clone();
 
         std::thread::spawn(move || {
@@ -686,6 +698,10 @@ impl LauncherApp {
                     )
                     .await?;
                     settings.installed_build_url = settings.build_url.clone();
+                    if settings.auto_ram {
+                        let rec = paths.recommend_ram(max_system_ram);
+                        settings.ram_gb = rec.recommended_gb;
+                    }
                     paths.save_settings(&settings)?;
                 }
 
@@ -908,7 +924,7 @@ impl eframe::App for LauncherApp {
                                 .desired_width(input_width)
                                 .margin(text_margin)
                                 .vertical_align(egui::Align::Center)
-                                .hint_text("Ссылка или путь к .zip / .rar файлу")
+                                .hint_text("")
                                 .font(egui::FontId::proportional(13.5)),
                         );
 
@@ -980,7 +996,7 @@ impl eframe::App for LauncherApp {
                             .desired_width(f32::INFINITY)
                             .margin(egui::Margin::symmetric(10.0, 8.0))
                             .vertical_align(egui::Align::Center)
-                            .hint_text("Например: -XX:+UseG1GC -XX:+UnlockExperimentalVMOptions")
+                            .hint_text("")
                             .font(egui::FontId::proportional(13.5)),
                     );
 
@@ -1012,9 +1028,81 @@ impl eframe::App for LauncherApp {
                                 ))
                                 .color(theme.secondary),
                             );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let rec_text = if self.ram_rec.mod_count > 0 {
+                                    format!(
+                                        "Рекомендуется: {} ГБ ({} мод., {:.0} МБ)",
+                                        self.ram_rec.recommended_gb,
+                                        self.ram_rec.mod_count,
+                                        self.ram_rec.total_mb
+                                    )
+                                } else {
+                                    format!(
+                                        "Рекомендуется: {} ГБ (базовый клиент)",
+                                        self.ram_rec.recommended_gb
+                                    )
+                                };
+
+                                ui.label(
+                                    RichText::new(rec_text)
+                                        .size(11.5)
+                                        .color(theme.secondary),
+                                );
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let is_auto = self.settings.auto_ram;
+                                        let fill = if is_auto {
+                                            theme.accent
+                                        } else {
+                                            theme.bg
+                                        };
+                                        let text_col = if is_auto {
+                                            theme.accent_text
+                                        } else {
+                                            theme.secondary
+                                        };
+
+                                        let btn = egui::Button::new(
+                                            RichText::new("Авто")
+                                                .size(10.5)
+                                                .color(text_col),
+                                        )
+                                        .fill(fill)
+                                        .stroke(egui::Stroke::new(1.0_f32, theme.border))
+                                        .rounding(Rounding::same(3.0))
+                                        .min_size(Vec2::new(42.0, 18.0));
+
+                                        let hint = if is_auto {
+                                            "Автоподбор ОЗУ включён (нажмите, чтобы выбрать вручную)"
+                                        } else {
+                                            "Включить автоподбор ОЗУ под сборку"
+                                        };
+
+                                        if ui
+                                            .add(btn)
+                                            .on_hover_text(hint)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            self.settings.auto_ram = !self.settings.auto_ram;
+                                            if self.settings.auto_ram {
+                                                self.ram_rec =
+                                                    self.paths.recommend_ram(self.max_system_ram);
+                                                self.settings.ram_gb =
+                                                    self.ram_rec.recommended_gb;
+                                            }
+                                            let _ = self.paths.save_settings(&self.settings);
+                                        }
+                                    },
+                                );
+                            });
                             ui.add_space(8.0);
                             ui.spacing_mut().slider_width = ui.available_width();
-                            ui.add(
+                            ui.add_enabled(
+                                !self.settings.auto_ram,
                                 egui::Slider::new(
                                     &mut self.settings.ram_gb,
                                     1..=self.max_system_ram,
@@ -1143,6 +1231,11 @@ impl eframe::App for LauncherApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     } else if let Some(err) = error_msg {
                         crate::log_and_show_error(&self.paths, &err);
+                        self.ram_rec = self.paths.recommend_ram(self.max_system_ram);
+                        if let Ok(saved) = self.paths.load_settings() {
+                            self.settings.ram_gb = saved.ram_gb.clamp(1, self.max_system_ram);
+                            self.settings.auto_ram = saved.auto_ram;
+                        }
                         resize_and_center(ctx, SETTINGS_SIZE);
                         self.screen = Screen::Settings;
                     }

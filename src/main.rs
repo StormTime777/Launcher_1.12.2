@@ -65,7 +65,7 @@ fn run(paths: &LauncherPaths) -> Result<()> {
         let mut viewport = egui::ViewportBuilder::default()
             .with_title("Launcher")
             .with_decorations(false)
-            .with_inner_size([554.0, 647.0])
+            .with_inner_size([554.0, 675.0])
             .with_resizable(false)
             .with_maximize_button(false);
 
