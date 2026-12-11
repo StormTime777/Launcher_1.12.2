@@ -16,8 +16,8 @@ use std::io::Write;
 use std::sync::Arc;
 use ui_themes::ThemeMode;
 
-const ICON_WHITE_BYTES: &[u8] = include_bytes!("../avatar_white.ico");
-const ICON_BLACK_BYTES: &[u8] = include_bytes!("../avatar_black.ico");
+pub const ICON_WHITE_BYTES: &[u8] = include_bytes!("../avatar_white.ico");
+pub const ICON_BLACK_BYTES: &[u8] = include_bytes!("../avatar_black.ico");
 
 fn main() {
     updater::cleanup_old_binary();
@@ -64,7 +64,8 @@ fn run(paths: &LauncherPaths) -> Result<()> {
 
         let mut viewport = egui::ViewportBuilder::default()
             .with_title("Launcher")
-            .with_inner_size([554.0, 615.0])
+            .with_decorations(false)
+            .with_inner_size([554.0, 647.0])
             .with_resizable(false)
             .with_maximize_button(false);
 
@@ -84,10 +85,8 @@ fn run(paths: &LauncherPaths) -> Result<()> {
             options,
             Box::new(move |cc| {
                 #[cfg(windows)]
-                {
-                    apply_title_bar_theme(cc, initial_dark);
-                    apply_window_icon(cc, initial_dark);
-                }
+                apply_window_icon(cc, initial_dark);
+
                 ui::setup_fonts(&cc.egui_ctx);
                 Ok(Box::new(app))
             }),
@@ -117,6 +116,8 @@ fn run_headless(paths: &LauncherPaths, settings: &mut LauncherSettings) -> Resul
             settings.installed_build_url = settings.build_url.clone();
             paths.save_settings(settings)?;
         }
+
+        installer::ensure_optifine(paths, None).await?;
         anyhow::Ok(())
     })?;
 
@@ -160,67 +161,6 @@ fn show_error_box(msg: &str) {
         .set_title("Ошибка Launcher")
         .set_description(msg)
         .show();
-}
-
-#[cfg(windows)]
-pub fn apply_title_bar_theme<H: raw_window_handle::HasWindowHandle>(window: &H, is_dark: bool) {
-    use raw_window_handle::RawWindowHandle;
-    use std::ffi::c_void;
-
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: isize,
-            dwattribute: u32,
-            pvattribute: *const c_void,
-            cbattribute: u32,
-        ) -> i32;
-    }
-
-    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
-    const DWMWA_CAPTION_COLOR: u32 = 35;
-    const DWMWA_TEXT_COLOR: u32 = 36;
-
-    if let Ok(handle) = window.window_handle() {
-        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-            let hwnd = win32.hwnd.get();
-            unsafe {
-                let dark_mode: i32 = if is_dark { 1 } else { 0 };
-                let res = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    &dark_mode as *const _ as *const c_void,
-                    std::mem::size_of::<i32>() as u32,
-                );
-                if res != 0 {
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_USE_IMMERSIVE_DARK_MODE_OLD,
-                        &dark_mode as *const _ as *const c_void,
-                        std::mem::size_of::<i32>() as u32,
-                    );
-                }
-
-                // Win32 COLORREF (0x00BBGGRR)
-                let caption_color: u32 = if is_dark { 0x00282323 } else { 0x00F0EAE8 };
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_CAPTION_COLOR,
-                    &caption_color as *const _ as *const c_void,
-                    std::mem::size_of::<u32>() as u32,
-                );
-
-                let text_color: u32 = if is_dark { 0x00A09696 } else { 0x00524641 };
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_TEXT_COLOR,
-                    &text_color as *const _ as *const c_void,
-                    std::mem::size_of::<u32>() as u32,
-                );
-            }
-        }
-    }
 }
 
 #[cfg(windows)]

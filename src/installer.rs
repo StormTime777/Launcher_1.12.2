@@ -31,6 +31,9 @@ const FORGE_INSTALLER_URL: &str =
     "https://maven.minecraftforge.net/net/minecraftforge/forge/1.12.2-14.23.5.2860/forge-1.12.2-14.23.5.2860-installer.jar";
 const VERSION_MANIFEST_URL: &str =
     "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+const OPTIFINE_FILENAME: &str = "OptiFine_1.12.2_HD_U_G5.jar";
+const OPTIFINE_MIRROR_URL: &str =
+    "https://github.com/StormTime777/Launcher_1.12.2/releases/download/assets/OptiFine_1.12.2_HD_U_G5.jar";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
@@ -126,10 +129,6 @@ async fn acquire_file_lock(lock_path: &Path) -> Result<File> {
     }
     anyhow::bail!("Не удалось получить блокировку установки: {}", lock_path.display());
 }
-
-// =========================================================
-// JAVA 8 & AUTHLIB-INJECTOR (ELY.BY)
-// =========================================================
 
 async fn install_java(
     client: &Client,
@@ -234,10 +233,6 @@ fn is_java_valid(java_path: &Path) -> bool {
     is_java8 && is_x64
 }
 
-// =========================================================
-// MINECRAFT VERSION JSON & CLIENT JAR
-// =========================================================
-
 async fn get_minecraft_version_doc(client: &Client, paths: &LauncherPaths) -> Result<Value> {
     let manifest: Value = client
         .get(VERSION_MANIFEST_URL)
@@ -291,10 +286,6 @@ async fn install_client_jar(
     report(progress, 30, "Клиентский JAR Minecraft готов.");
     Ok(())
 }
-
-// =========================================================
-// LIBRARIES & NATIVES
-// =========================================================
 
 async fn install_libraries(
     client: &Client,
@@ -366,9 +357,12 @@ fn push_lib_file(out: &mut Vec<(String, String, String)>, elem: &Value) {
     }
 }
 
-// =========================================================
-// FORGE
-// =========================================================
+fn clean_win_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix(r"\\?\")
+        .unwrap_or(s.as_ref())
+        .to_string()
+}
 
 async fn install_forge(
     client: &Client,
@@ -397,12 +391,15 @@ async fn install_forge(
     }
 
     report(progress, 40, "Установка Forge 1.12.2...");
+    let installer_arg = clean_win_path(&installer_path);
+    let game_dir_arg = clean_win_path(&paths.game);
+
     let mut cmd = tokio::process::Command::new(&paths.java_exe);
-    cmd.current_dir(&paths.game)
+    cmd.current_dir(&game_dir_arg)
         .arg("-jar")
-        .arg(&installer_path)
+        .arg(&installer_arg)
         .arg("--installClient")
-        .arg(&paths.game);
+        .arg(&game_dir_arg);
 
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -426,6 +423,97 @@ async fn install_forge(
     let _ = fs::remove_file(&installer_path);
     report(progress, 65, "Forge успешно установлен и проверен.");
     Ok(())
+}
+
+pub fn has_optifine(mods_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(mods_dir) else {
+        return false;
+    };
+
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if !path.is_file() {
+            return false;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        name.contains("optifine") && name.ends_with(".jar")
+    })
+}
+
+pub async fn ensure_optifine(
+    paths: &LauncherPaths,
+    progress: Option<ProgressCallback>,
+) -> Result<()> {
+    let mods_dir = paths.game.join("mods");
+    fs::create_dir_all(&mods_dir)?;
+
+    if has_optifine(&mods_dir) {
+        return Ok(());
+    }
+
+    report(&progress, 95, "Установка OptiFine 1.12.2 HD U G5...");
+    let client = build_http_client()?;
+    let target_path = mods_dir.join(OPTIFINE_FILENAME);
+
+    let bytes = match download_optifine_direct(&client, OPTIFINE_MIRROR_URL).await {
+        Ok(b) => b,
+        Err(_) => download_optifine_fallback(&client, OPTIFINE_FILENAME)
+            .await
+            .context("Не удалось скачать OptiFine 1.12.2 HD U G5")?,
+    };
+
+    if !bytes.starts_with(b"PK\x03\x04") {
+        anyhow::bail!("Скачанный файл OptiFine повреждён или не является JAR");
+    }
+
+    let tmp_path = mods_dir.join(format!("{OPTIFINE_FILENAME}.part"));
+    fs::write(&tmp_path, &bytes)?;
+    move_file_with_retry(&tmp_path, &target_path).await?;
+
+    report(&progress, 100, "OptiFine 1.12.2 установлен.");
+    Ok(())
+}
+
+async fn download_optifine_direct(client: &Client, url: &str) -> Result<Vec<u8>> {
+    let resp = client.get(url).send().await?.error_for_status()?;
+    let bytes = resp.bytes().await?.to_vec();
+    if !bytes.starts_with(b"PK\x03\x04") {
+        anyhow::bail!("Некорректный ответ по прямой ссылке");
+    }
+    Ok(bytes)
+}
+
+async fn download_optifine_fallback(client: &Client, filename: &str) -> Result<Vec<u8>> {
+    let adload_url = format!("https://optifine.net/adloadx?f={filename}");
+    let html = client
+        .get(&adload_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+
+    let needle = format!("downloadx?f={filename}&x=");
+    let start = html
+        .find(&needle)
+        .ok_or_else(|| anyhow!("Ссылка downloadx не найдена на странице OptiFine"))?;
+    let rest = &html[start..];
+    let end = rest
+        .find(['\'', '"'])
+        .ok_or_else(|| anyhow!("Не удалось разобрать токен OptiFine"))?;
+
+    let download_url = format!("https://optifine.net/{}", &rest[..end]);
+    let bytes = client
+        .get(&download_url)
+        .header("Referer", &adload_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?
+        .to_vec();
+
+    Ok(bytes)
 }
 
 pub fn find_forge_json(versions_dir: &Path) -> Option<PathBuf> {
@@ -483,10 +571,6 @@ fn is_forge_valid(json_path: &Path, client_jar: &Path, libraries_dir: &Path) -> 
     }
     true
 }
-
-// =========================================================
-// ASSETS
-// =========================================================
 
 async fn install_assets(
     client: &Client,
@@ -550,10 +634,6 @@ async fn install_assets(
     report(progress, 99, "Minecraft Assets установлены.");
     Ok(())
 }
-
-// =========================================================
-// HELPERS (DOWNLOAD, SHA1, MAVEN, ZIP/RAR, RETRY)
-// =========================================================
 
 pub fn is_library_allowed(lib: &Value) -> bool {
     let Some(rules) = lib["rules"].as_array() else {

@@ -24,12 +24,23 @@ pub struct LauncherPaths {
 
 impl LauncherPaths {
     pub fn new() -> Result<Self> {
-        let appdata = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .or_else(dirs::config_dir)
-            .context("Не удалось определить папку %APPDATA%")?;
+        let is_local_dir = |p: &PathBuf| {
+            let s = p.to_string_lossy();
+            !s.is_empty() && !s.starts_with(r"\\") && !s.starts_with("//")
+        };
 
-        let base = appdata.join(".launcher");
+        let root_dir = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .filter(is_local_dir)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .filter(is_local_dir)
+            })
+            .or_else(|| dirs::config_dir().filter(is_local_dir))
+            .unwrap_or_else(|| PathBuf::from(r"C:\LauncherData"));
+
+        let base = root_dir.join(".launcher");
         let game = base.join("game");
         let runtime = base.join("runtime");
         let java8 = runtime.join("java8");

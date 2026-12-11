@@ -1,17 +1,18 @@
 use crate::downloader::download_and_install_pack;
-use crate::installer::{install_minecraft, ProgressUpdate};
+use crate::installer::{ensure_optifine, install_minecraft, ProgressUpdate};
 use crate::runner::launch_minecraft;
 use crate::settings::{LauncherPaths, LauncherSettings};
 use crate::ui_themes::{Theme, ThemeMode};
 use crate::updater::{check_for_update, download_and_apply_update, UpdateInfo, CURRENT_VERSION};
-use eframe::egui::{self, RichText, Rounding, Vec2};
+use eframe::egui::{self, Color32, RichText, Rounding, Vec2};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use sysinfo::System;
 
-const SETTINGS_SIZE: Vec2 = Vec2::new(554.0, 615.0);
-const PROGRESS_SIZE: Vec2 = Vec2::new(420.0, 130.0);
+const SETTINGS_SIZE: Vec2 = Vec2::new(554.0, 647.0);
+const PROGRESS_SIZE: Vec2 = Vec2::new(420.0, 162.0);
+const TITLEBAR_HEIGHT: f32 = 32.0;
 
 pub fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -29,12 +30,80 @@ pub fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+fn load_icon_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    Some(ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
+}
+
 fn open_folder(path: &Path) {
     let _ = std::fs::create_dir_all(path);
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("explorer").arg(path).spawn();
     }
+}
+
+fn titlebar_button(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    theme: &Theme,
+    is_close: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if is_close {
+            if response.is_pointer_button_down_on() {
+                Color32::from_rgb(190, 20, 35)
+            } else if response.hovered() {
+                Color32::from_rgb(232, 17, 35)
+            } else {
+                Color32::TRANSPARENT
+            }
+        } else if response.is_pointer_button_down_on() {
+            theme.accent
+        } else if response.hovered() {
+            theme.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+
+        let fg = if is_close && (response.hovered() || response.is_pointer_button_down_on()) {
+            Color32::WHITE
+        } else if !is_close && response.is_pointer_button_down_on() {
+            theme.accent_text
+        } else if response.hovered() {
+            theme.fg
+        } else {
+            theme.secondary
+        };
+
+        let painter = ui.painter();
+        if bg != Color32::TRANSPARENT {
+            painter.rect_filled(rect, Rounding::ZERO, bg);
+        }
+
+        let c = rect.center();
+        let stroke = egui::Stroke::new(1.2_f32, fg);
+        if is_close {
+            let d = 4.5;
+            painter.line_segment(
+                [egui::Pos2::new(c.x - d, c.y - d), egui::Pos2::new(c.x + d, c.y + d)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::Pos2::new(c.x + d, c.y - d), egui::Pos2::new(c.x - d, c.y + d)],
+                stroke,
+            );
+        } else {
+            painter.line_segment(
+                [egui::Pos2::new(c.x - 5.0, c.y), egui::Pos2::new(c.x + 5.0, c.y)],
+                stroke,
+            );
+        }
+    }
+    response
 }
 
 fn folder_button(ui: &mut egui::Ui, size: Vec2, theme: &Theme) -> egui::Response {
@@ -117,7 +186,6 @@ fn theme_toggle_button(ui: &mut egui::Ui, size: Vec2, theme: &Theme) -> egui::Re
 
         let c = rect.center();
         if theme.is_dark {
-            // Иконка солнца (переключить на светлую)
             painter.circle_filled(c, 4.2, icon_color);
             let stroke = egui::Stroke::new(1.5_f32, icon_color);
             for i in 0..8 {
@@ -126,7 +194,6 @@ fn theme_toggle_button(ui: &mut egui::Ui, size: Vec2, theme: &Theme) -> egui::Re
                 painter.line_segment([c + dir * 6.8, c + dir * 9.2], stroke);
             }
         } else {
-            // Иконка полумесяца (переключить на тёмную)
             painter.circle_filled(c, 7.0, icon_color);
             painter.circle_filled(c + Vec2::new(3.2, -2.2), 6.0, bg);
         }
@@ -191,6 +258,9 @@ pub struct LauncherApp {
     warning: Option<String>,
     available_update: Option<UpdateInfo>,
     update_check_rx: Option<Receiver<Option<UpdateInfo>>>,
+    icon_white: Option<egui::TextureHandle>,
+    icon_black: Option<egui::TextureHandle>,
+    icons_loaded: bool,
     screen: Screen,
 }
 
@@ -221,8 +291,94 @@ impl LauncherApp {
             warning: None,
             available_update: None,
             update_check_rx: Some(upd_rx),
+            icon_white: None,
+            icon_black: None,
+            icons_loaded: false,
             screen: Screen::Settings,
         }
+    }
+
+    fn render_custom_titlebar(&self, ctx: &egui::Context, theme: &Theme) {
+        egui::TopBottomPanel::top("custom_titlebar")
+            .exact_height(TITLEBAR_HEIGHT)
+            .frame(
+                egui::Frame::none()
+                    .fill(theme.header)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                let bar_rect = ui.max_rect();
+                let btn_w = 38.0;
+                let drag_rect = egui::Rect::from_min_max(
+                    bar_rect.min,
+                    egui::Pos2::new(bar_rect.max.x - btn_w * 2.0, bar_rect.max.y),
+                );
+                let drag_resp = ui.interact(
+                    drag_rect,
+                    ui.id().with("titlebar_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+
+                ui.allocate_ui_at_rect(bar_rect, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(12.0);
+
+                        let tex = if theme.is_dark {
+                            self.icon_white.as_ref()
+                        } else {
+                            self.icon_black.as_ref()
+                        };
+
+                        if let Some(tex) = tex {
+                            let (icon_box, _) = ui.allocate_exact_size(
+                                Vec2::new(16.0, TITLEBAR_HEIGHT),
+                                egui::Sense::hover(),
+                            );
+                            let img_rect =
+                                egui::Rect::from_center_size(icon_box.center(), Vec2::splat(16.0));
+                            egui::Image::new(tex).paint_at(ui, img_rect);
+                            ui.add_space(8.0);
+                        }
+
+                        ui.label(
+                            RichText::new("Launcher")
+                                .size(12.5)
+                                .color(theme.title),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            if titlebar_button(
+                                ui,
+                                Vec2::new(btn_w, TITLEBAR_HEIGHT),
+                                theme,
+                                true,
+                            )
+                            .on_hover_text("Закрыть")
+                            .clicked()
+                            {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+
+                            if titlebar_button(
+                                ui,
+                                Vec2::new(btn_w, TITLEBAR_HEIGHT),
+                                theme,
+                                false,
+                            )
+                            .on_hover_text("Свернуть")
+                            .clicked()
+                            {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
+                        });
+                    });
+                });
+            });
     }
 
     fn start_update(&mut self, ctx: &egui::Context, info: UpdateInfo) {
@@ -312,11 +468,18 @@ impl LauncherApp {
                             .eq_ignore_ascii_case(&settings.installed_build_url));
 
                 if should_download {
-                    download_and_install_pack(&paths, &settings.build_url, force_update, Some(cb))
-                        .await?;
+                    download_and_install_pack(
+                        &paths,
+                        &settings.build_url,
+                        force_update,
+                        Some(cb.clone()),
+                    )
+                    .await?;
                     settings.installed_build_url = settings.build_url.clone();
                     paths.save_settings(&settings)?;
                 }
+
+                ensure_optifine(&paths, Some(cb)).await?;
 
                 launch_minecraft(
                     &paths,
@@ -351,6 +514,12 @@ impl LauncherApp {
 
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if !self.icons_loaded {
+            self.icon_white = load_icon_texture(ctx, "launcher_icon_white", crate::ICON_WHITE_BYTES);
+            self.icon_black = load_icon_texture(ctx, "launcher_icon_black", crate::ICON_BLACK_BYTES);
+            self.icons_loaded = true;
+        }
+
         if let Some(rx) = &self.update_check_rx {
             if let Ok(result) = rx.try_recv() {
                 self.available_update = result;
@@ -361,12 +530,19 @@ impl eframe::App for LauncherApp {
         let theme = Theme::from_mode(self.theme_mode);
         theme.apply(ctx);
 
+        self.render_custom_titlebar(ctx, &theme);
+
         if matches!(self.screen, Screen::Settings) {
             egui::TopBottomPanel::top("header")
                 .frame(
                     egui::Frame::none()
                         .fill(theme.header)
-                        .inner_margin(egui::Margin::symmetric(24.0, 16.0)),
+                        .inner_margin(egui::Margin {
+                            left: 24.0,
+                            right: 24.0,
+                            top: 8.0,
+                            bottom: 16.0,
+                        }),
                 )
                 .show(ctx, |ui| {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::BOTTOM), |ui| {
@@ -390,7 +566,7 @@ impl eframe::App for LauncherApp {
         let panel_margin = if matches!(self.screen, Screen::Settings) {
             egui::Margin::same(24.0)
         } else {
-            egui::Margin::symmetric(22.0, 18.0)
+            egui::Margin::symmetric(22.0, 16.0)
         };
 
         egui::CentralPanel::default()
@@ -562,7 +738,7 @@ impl eframe::App for LauncherApp {
                     );
                     ui.add_space(6.0);
                     ui.checkbox(&mut self.settings.use_ely_by, "Система скинов Ely.by");
-                    
+
                     if let Some(warn) = &self.warning {
                         ui.add_space(10.0);
                         ui.label(RichText::new(warn).color(theme.warning));
@@ -581,10 +757,7 @@ impl eframe::App for LauncherApp {
 
                                     let is_dark = self.theme_mode == ThemeMode::Dark;
                                     #[cfg(windows)]
-                                    {
-                                        crate::apply_title_bar_theme(frame, is_dark);
-                                        crate::apply_window_icon(frame, is_dark);
-                                    }
+                                    crate::apply_window_icon(frame, is_dark);
                                 }
 
                                 ui.with_layout(
@@ -666,5 +839,15 @@ impl eframe::App for LauncherApp {
                     }
                 }
             });
+
+        let border_painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("window_border"),
+        ));
+        border_painter.rect_stroke(
+            ctx.screen_rect(),
+            Rounding::ZERO,
+            egui::Stroke::new(1.0_f32, theme.border),
+        );
     }
 }
