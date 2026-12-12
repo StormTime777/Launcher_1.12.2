@@ -261,6 +261,7 @@ impl LauncherApp {
                             .clicked()
                             {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                std::process::exit(0);
                             }
 
                             if titlebar_button(
@@ -423,6 +424,7 @@ impl LauncherApp {
                 let ctx_started = ctx_clone.clone();
                 let on_spawned = Box::new(move || {
                     let _ = tx_started.send(WorkerEvent::GameStarted);
+                    ctx_started.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     ctx_started.request_repaint();
                 });
 
@@ -439,15 +441,22 @@ impl LauncherApp {
             match result {
                 Ok(LaunchOutcome::Clean) => {
                     let _ = tx.send(WorkerEvent::Done);
+                    // Завершаем процесс напрямую, так как скрытое окно в Windows может не разбудить update()
+                    std::process::exit(0);
                 }
                 Ok(LaunchOutcome::Crashed(details)) => {
                     let _ = tx.send(WorkerEvent::Crashed(details));
+                    ctx_clone.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx_clone.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx_clone.request_repaint();
                 }
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::Error(format!("{e:?}")));
+                    ctx_clone.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx_clone.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx_clone.request_repaint();
                 }
             }
-            ctx_clone.request_repaint();
         });
 
         resize_and_center(ctx, PROGRESS_SIZE);
@@ -462,6 +471,10 @@ impl LauncherApp {
 
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            std::process::exit(0);
+        }
+
         if !self.icons_loaded {
             self.icon_white = load_icon_texture(ctx, "launcher_icon_white", crate::ICON_WHITE_BYTES);
             self.icon_black = load_icon_texture(ctx, "launcher_icon_black", crate::ICON_BLACK_BYTES);
@@ -641,7 +654,6 @@ impl eframe::App for LauncherApp {
                                 .desired_width(input_width)
                                 .margin(text_margin)
                                 .vertical_align(egui::Align::Center)
-                                .hint_text("Ссылка или путь к .zip / .rar файлу")
                                 .font(egui::FontId::proportional(13.5)),
                         );
 
@@ -713,7 +725,6 @@ impl eframe::App for LauncherApp {
                             .desired_width(f32::INFINITY)
                             .margin(egui::Margin::symmetric(10.0, 8.0))
                             .vertical_align(egui::Align::Center)
-                            .hint_text("Например: -XX:+UseG1GC -XX:+UnlockExperimentalVMOptions")
                             .font(egui::FontId::proportional(13.5)),
                     );
 
@@ -945,7 +956,6 @@ impl eframe::App for LauncherApp {
                                 *status = upd.status;
                             }
                             WorkerEvent::GameStarted => {
-                                // Сразу прячем окно лаунчера, оставляя в фоне только 20-сек контроль краша
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                             }
                             WorkerEvent::Done => finished = true,
@@ -973,6 +983,7 @@ impl eframe::App for LauncherApp {
 
                     if finished {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        std::process::exit(0);
                     } else if let Some(details) = crashed_details {
                         let _ = crate::append_error_log(&self.paths, &details.summary);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1055,7 +1066,6 @@ impl eframe::App for LauncherApp {
 
                     ui.add_space(12.0);
 
-                    // Блок выгрузки на MCLogs
                     egui::Frame::none()
                         .fill(theme.panel)
                         .stroke(egui::Stroke::new(1.0_f32, theme.border))
