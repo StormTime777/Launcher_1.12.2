@@ -16,7 +16,7 @@ const PROGRESS_SIZE: Vec2 = Vec2::new(420.0, 162.0);
 const TITLEBAR_HEIGHT: f32 = 32.0;
 
 const JVM_PRESETS: &[(&str, &str)] = &[
-    ("Дефолт", ""),
+    ("Стандарт", ""),
     (
         "G1GC (сборки)",
         "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=50 -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=8M -XX:G1ReservePercent=20",
@@ -119,6 +119,18 @@ fn open_folder(path: &Path) {
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+}
+
+fn open_log_file(paths: &LauncherPaths) {
+    if !paths.log_file.exists() {
+        paths.write_log("Лог-файл открыт пользователем.");
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("notepad")
+            .arg(&paths.log_file)
+            .spawn();
     }
 }
 
@@ -634,6 +646,30 @@ impl LauncherApp {
         };
     }
 
+    fn reinstall_core_and_launch(&mut self, ctx: &egui::Context) {
+        self.paths
+            .write_log("Запущена переустановка ядра (versions, libraries, natives)...");
+
+        for dir in [&self.paths.versions, &self.paths.libraries, &self.paths.natives] {
+            if dir.exists() {
+                if let Err(e) = std::fs::remove_dir_all(dir) {
+                    self.warning = Some(format!(
+                        "Не удалось очистить {}: {e}",
+                        dir.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    return;
+                }
+            }
+        }
+
+        if let Err(e) = self.paths.initialize() {
+            self.warning = Some(format!("Ошибка подготовки директорий: {e}"));
+            return;
+        }
+
+        self.start_launch(ctx);
+    }
+
     fn start_launch(&mut self, ctx: &egui::Context) {
         self.settings.username = self.settings.username.trim().to_string();
         self.settings.build_url = self.settings.build_url.trim().trim_matches('"').to_string();
@@ -924,7 +960,7 @@ impl eframe::App for LauncherApp {
                                 .desired_width(input_width)
                                 .margin(text_margin)
                                 .vertical_align(egui::Align::Center)
-                                .hint_text("")
+                                .hint_text("Ссылка или путь к .zip / .rar файлу")
                                 .font(egui::FontId::proportional(13.5)),
                         );
 
@@ -996,7 +1032,7 @@ impl eframe::App for LauncherApp {
                             .desired_width(f32::INFINITY)
                             .margin(egui::Margin::symmetric(10.0, 8.0))
                             .vertical_align(egui::Align::Center)
-                            .hint_text("")
+                            .hint_text("Например: -XX:+UseG1GC -XX:+UnlockExperimentalVMOptions")
                             .font(egui::FontId::proportional(13.5)),
                     );
 
@@ -1160,7 +1196,7 @@ impl eframe::App for LauncherApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let clicked = ui
+                                        let btn_resp = ui
                                             .allocate_ui_with_layout(
                                                 Vec2::new(162.0, 42.0),
                                                 egui::Layout::centered_and_justified(
@@ -1175,13 +1211,34 @@ impl eframe::App for LauncherApp {
                                                     )
                                                     .fill(theme.accent)
                                                     .rounding(Rounding::same(4.0));
-                                                    ui.add(btn).clicked()
+                                                    ui.add(btn)
+                                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 },
                                             )
                                             .inner;
 
-                                        if clicked || ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                        {
+                                        let trigger_launch = btn_resp.clicked()
+                                            || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let mut trigger_reinstall_core = false;
+
+                                        btn_resp.context_menu(|ui| {
+                                            ui.set_min_width(210.0);
+                                            if ui
+                                                .button("Переустановить Forge и библиотеки")
+                                                .clicked()
+                                            {
+                                                trigger_reinstall_core = true;
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Открыть лог лаунчера").clicked() {
+                                                open_log_file(&self.paths);
+                                                ui.close_menu();
+                                            }
+                                        });
+
+                                        if trigger_reinstall_core {
+                                            self.reinstall_core_and_launch(ctx);
+                                        } else if trigger_launch {
                                             self.start_launch(ctx);
                                         }
                                     },

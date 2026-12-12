@@ -301,22 +301,32 @@ pub async fn download_and_install_pack(
 }
 
 fn clean_game_dirs(game_dir: &Path) -> Result<()> {
-    const KEEP_DIRS: &[&str] = &["assets", "libraries", "natives", "versions"];
+    const KEEP_ENTRIES: &[&str] = &[
+        "assets",
+        "libraries",
+        "natives",
+        "versions",
+        "launcher_profiles.json",
+    ];
 
-    if !game_dir.exists() {
-        return Ok(());
-    }
-
-    for entry in fs::read_dir(game_dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
+    if let Ok(entries) = std::fs::read_dir(game_dir) {
+        for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if !KEEP_DIRS.iter().any(|k| name_str.eq_ignore_ascii_case(k)) {
-                let _ = fs::remove_dir_all(entry.path());
+
+            if KEEP_ENTRIES.iter().any(|keep| keep.eq_ignore_ascii_case(&name_str)) {
+                continue;
+            }
+
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
             }
         }
     }
+
     Ok(())
 }
 
