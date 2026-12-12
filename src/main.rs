@@ -2,6 +2,7 @@
 
 mod downloader;
 mod installer;
+mod mclogs;
 mod runner;
 mod settings;
 mod ui;
@@ -120,12 +121,31 @@ fn run_headless(paths: &LauncherPaths, settings: &mut LauncherSettings) -> Resul
         anyhow::Ok(())
     })?;
 
-    runner::launch_minecraft(
+    if let runner::LaunchOutcome::Crashed(details) = runner::launch_minecraft(
         paths,
         &settings.username,
         settings.ram_gb,
         &settings.java_args,
         settings.use_ely_by,
+        None,
+    )? {
+        anyhow::bail!("{}", details.summary);
+    }
+    Ok(())
+}
+
+pub fn append_error_log(paths: &LauncherPaths, full_error: &str) -> std::result::Result<(), std::io::Error> {
+    fs::create_dir_all(&paths.game)?;
+    let log_path = paths.game.join("launcher_error.log");
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    writeln!(
+        f,
+        "[{}]\n{}\n----------------------------------------",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        full_error
     )?;
     Ok(())
 }
@@ -133,21 +153,7 @@ fn run_headless(paths: &LauncherPaths, settings: &mut LauncherSettings) -> Resul
 pub fn log_and_show_error(paths: &LauncherPaths, full_error: &str) {
     let mut message = full_error.to_string();
 
-    if let Err(log_err) = (|| -> Result<()> {
-        fs::create_dir_all(&paths.game)?;
-        let log_path = paths.game.join("launcher_error.log");
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)?;
-        writeln!(
-            f,
-            "[{}]\n{}\n----------------------------------------",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-            full_error
-        )?;
-        Ok(())
-    })() {
+    if let Err(log_err) = append_error_log(paths, full_error) {
         message.push_str(&format!("\n\nНе удалось записать лог:\n{log_err}"));
     }
 

@@ -19,13 +19,27 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+#[derive(Debug, Clone)]
+pub struct CrashDetails {
+    pub summary: String,
+    pub full_log: String,
+    pub report_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub enum LaunchOutcome {
+    Clean,
+    Crashed(CrashDetails),
+}
+
 pub fn launch_minecraft(
     paths: &LauncherPaths,
     username: &str,
     ram_gb: u32,
     java_args: &str,
     use_ely_by: bool,
-) -> Result<()> {
+    on_spawned: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<LaunchOutcome> {
     paths.initialize()?;
     let _ = remove_tl_mods(&paths.game);
 
@@ -34,8 +48,7 @@ pub fn launch_minecraft(
         anyhow::bail!("Ник не может быть пустым.");
     }
     if !paths.java_exe.exists() {
-        anyhow::bail!("Не найдена встроенная Java 8:
-{}", paths.java_exe.display());
+        anyhow::bail!("Не найдена встроенная Java 8:\n{}", paths.java_exe.display());
     }
 
     let ram_gb = ram_gb.clamp(1, 32);
@@ -153,67 +166,87 @@ pub fn launch_minecraft(
     let mut child = cmd.spawn().context("Не удалось запустить Java")?;
     paths.write_log(&format!("Minecraft запущен. PID: {}", child.id()));
 
+    // Сразу сигнализируем UI, что процесс Java стартовал (окно можно скрывать)
+    if let Some(cb) = on_spawned {
+        cb();
+    }
+
     for _ in 0..80 {
         std::thread::sleep(std::time::Duration::from_millis(250));
         if let Some(status) = child.try_wait()? {
             if !status.success() {
-                let report_text = diagnose_crash(&paths.game, launch_time, status.code());
-                paths.write_log(&format!("Обнаружен сбой при запуске:
-{report_text}"));
-                anyhow::bail!("{report_text}");
+                let details = diagnose_crash(paths, launch_time, status.code());
+                paths.write_log(&format!("Обнаружен сбой при запуске:\n{}", details.summary));
+                return Ok(LaunchOutcome::Crashed(details));
             }
             break;
         }
     }
 
-    Ok(())
+    Ok(LaunchOutcome::Clean)
 }
 
 fn diagnose_crash(
-    game_dir: &Path,
+    paths: &LauncherPaths,
     since: std::time::SystemTime,
     exit_code: Option<i32>,
-) -> String {
+) -> CrashDetails {
     let code_str = exit_code
         .map(|c| c.to_string())
         .unwrap_or_else(|| "неизвестен".to_string());
 
-    if let Some((report_path, content)) = find_recent_crash_report(game_dir, since) {
-        let summary = summarize_crash_text(&content);
-        return format!(
-            "Minecraft аварийно завершился на старте (код {code_str}).
-
-{summary}
-
-Полный отчёт:
-{}",
-            report_path.display()
+    if let Some((report_path, content)) = find_recent_crash_report(&paths.game, since) {
+        let short = summarize_crash_text(&content);
+        let summary = format!(
+            "Minecraft аварийно завершился на старте (код {code_str}).\n\n{short}"
         );
+        return CrashDetails {
+            summary,
+            full_log: content,
+            report_path: Some(report_path),
+        };
     }
 
-    let latest_log = game_dir.join("logs").join("latest.log");
+    let latest_log = paths.game.join("logs").join("latest.log");
     if let Ok(text) = fs::read_to_string(&latest_log) {
         let lower = text.to_lowercase();
-        if lower.contains("outofmemoryerror") {
-            return format!(
+        let summary = if lower.contains("outofmemoryerror") {
+            format!(
                 "Minecraft завершился из-за нехватки оперативной памяти (код {code_str}). Увеличь объём ОЗУ в настройках."
-            );
-        }
-        let tail: Vec<&str> = text.lines().rev().take(8).collect();
-        if !tail.is_empty() {
-            let joined: Vec<&str> = tail.into_iter().rev().collect();
-            return format!(
-                "Minecraft завершился сразу после запуска (код {code_str}).
+            )
+        } else {
+            let tail: Vec<&str> = text.lines().rev().take(8).collect();
+            if !tail.is_empty() {
+                let joined: Vec<&str> = tail.into_iter().rev().collect();
+                format!(
+                    "Minecraft завершился сразу после запуска (код {code_str}).\n\nПоследние строки latest.log:\n{}",
+                    joined.join("\n")
+                )
+            } else {
+                format!("Процесс Minecraft завершился сразу после запуска (код выхода: {code_str}).")
+            }
+        };
 
-Последние строки latest.log:
-{}",
-                joined.join("
-")
-            );
-        }
+        return CrashDetails {
+            summary,
+            full_log: text,
+            report_path: Some(latest_log),
+        };
     }
 
-    format!("Процесс Minecraft завершился сразу после запуска (код выхода: {code_str}).")
+    let fallback_log = fs::read_to_string(&paths.log_file).unwrap_or_default();
+    let summary =
+        format!("Процесс Minecraft завершился сразу после запуска (код выхода: {code_str}).");
+
+    CrashDetails {
+        full_log: if fallback_log.trim().is_empty() {
+            summary.clone()
+        } else {
+            fallback_log
+        },
+        summary,
+        report_path: None,
+    }
 }
 
 fn find_recent_crash_report(
@@ -286,8 +319,7 @@ fn summarize_crash_text(content: &str) -> String {
     if out.is_empty() {
         out.push("Причина: ошибка инициализации модов или Forge.".to_string());
     }
-    out.join("
-")
+    out.join("\n")
 }
 
 fn build_classpath(paths: &LauncherPaths, libraries: &[Value]) -> Result<Vec<String>> {
@@ -316,8 +348,7 @@ fn build_classpath(paths: &LauncherPaths, libraries: &[Value]) -> Result<Vec<Str
             .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
 
         if !full_path.exists() {
-            anyhow::bail!("Не найдена библиотека:
-{}", full_path.display());
+            anyhow::bail!("Не найдена библиотека:\n{}", full_path.display());
         }
 
         let full_str = full_path.to_string_lossy().to_string();

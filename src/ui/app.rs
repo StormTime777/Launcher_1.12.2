@@ -5,7 +5,8 @@ use super::widgets::{
 };
 use crate::downloader::download_and_install_pack;
 use crate::installer::{ensure_optifine, install_minecraft, ProgressUpdate};
-use crate::runner::launch_minecraft;
+use crate::mclogs::upload_to_mclogs;
+use crate::runner::{launch_minecraft, CrashDetails, LaunchOutcome};
 use crate::settings::{LauncherPaths, LauncherSettings, RamRecommendation};
 use crate::updater::{check_for_update, download_and_apply_update, UpdateInfo, CURRENT_VERSION};
 use eframe::egui::{self, RichText, Rounding, Vec2};
@@ -16,6 +17,7 @@ use sysinfo::System;
 
 const SETTINGS_SIZE: Vec2 = Vec2::new(554.0, 675.0);
 const PROGRESS_SIZE: Vec2 = Vec2::new(420.0, 162.0);
+const CRASH_SIZE: Vec2 = Vec2::new(520.0, 390.0);
 const TITLEBAR_HEIGHT: f32 = 32.0;
 
 const JVM_PRESETS: &[(&str, &str)] = &[
@@ -101,7 +103,9 @@ fn resize_and_center(ctx: &egui::Context, target_size: Vec2) {
 
 enum WorkerEvent {
     Progress(ProgressUpdate),
+    GameStarted,
     Done,
+    Crashed(CrashDetails),
     Error(String),
 }
 
@@ -111,6 +115,14 @@ enum Screen {
         percent: u8,
         status: String,
         rx: Receiver<WorkerEvent>,
+    },
+    Crash {
+        details: CrashDetails,
+        uploading: bool,
+        upload_rx: Option<Receiver<Result<String, String>>>,
+        mclogs_url: Option<String>,
+        upload_error: Option<String>,
+        copied: bool,
     },
 }
 
@@ -171,6 +183,21 @@ impl LauncherApp {
             skin_preview,
             screen: Screen::Settings,
         }
+    }
+
+    fn return_to_settings(&mut self, ctx: &egui::Context) {
+        self.ram_rec = self.paths.recommend_ram(self.max_system_ram);
+        if let Ok(saved) = self.paths.load_settings() {
+            self.settings.ram_gb = saved.ram_gb.clamp(1, self.max_system_ram);
+            self.settings.auto_ram = saved.auto_ram;
+        }
+        let target_h = if self.available_update.is_some() {
+            SETTINGS_SIZE.y + 55.0
+        } else {
+            SETTINGS_SIZE.y
+        };
+        resize_and_center(ctx, Vec2::new(SETTINGS_SIZE.x, target_h));
+        self.screen = Screen::Settings;
     }
 
     fn render_custom_titlebar(&self, ctx: &egui::Context, theme: &Theme) {
@@ -392,19 +419,29 @@ impl LauncherApp {
                     status: "Запуск Minecraft...".to_string(),
                 });
 
+                let tx_started = tx.clone();
+                let ctx_started = ctx_clone.clone();
+                let on_spawned = Box::new(move || {
+                    let _ = tx_started.send(WorkerEvent::GameStarted);
+                    ctx_started.request_repaint();
+                });
+
                 launch_minecraft(
                     &paths,
                     &settings.username,
                     settings.ram_gb,
                     &settings.java_args,
                     settings.use_ely_by,
-                )?;
-                anyhow::Ok(())
+                    Some(on_spawned),
+                )
             });
 
             match result {
-                Ok(()) => {
+                Ok(LaunchOutcome::Clean) => {
                     let _ = tx.send(WorkerEvent::Done);
+                }
+                Ok(LaunchOutcome::Crashed(details)) => {
+                    let _ = tx.send(WorkerEvent::Crashed(details));
                 }
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::Error(format!("{e:?}")));
@@ -480,11 +517,13 @@ impl eframe::App for LauncherApp {
                 });
         }
 
-        let panel_margin = if matches!(self.screen, Screen::Settings) {
-            egui::Margin::same(24.0)
-        } else {
-            egui::Margin::symmetric(22.0, 16.0)
+        let panel_margin = match self.screen {
+            Screen::Settings => egui::Margin::same(24.0),
+            Screen::Installing { .. } => egui::Margin::symmetric(22.0, 16.0),
+            Screen::Crash { .. } => egui::Margin::symmetric(22.0, 16.0),
         };
+
+        let mut go_back_to_settings = false;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(theme.bg).inner_margin(panel_margin))
@@ -896,6 +935,7 @@ impl eframe::App for LauncherApp {
                     rx,
                 } => {
                     let mut finished = false;
+                    let mut crashed_details: Option<CrashDetails> = None;
                     let mut error_msg = None;
 
                     while let Ok(ev) = rx.try_recv() {
@@ -904,7 +944,12 @@ impl eframe::App for LauncherApp {
                                 *percent = upd.percent;
                                 *status = upd.status;
                             }
+                            WorkerEvent::GameStarted => {
+                                // Сразу прячем окно лаунчера, оставляя в фоне только 20-сек контроль краша
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            }
                             WorkerEvent::Done => finished = true,
+                            WorkerEvent::Crashed(details) => crashed_details = Some(details),
                             WorkerEvent::Error(err) => error_msg = Some(err),
                         }
                     }
@@ -928,23 +973,252 @@ impl eframe::App for LauncherApp {
 
                     if finished {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    } else if let Some(err) = error_msg {
-                        crate::log_and_show_error(&self.paths, &err);
-                        self.ram_rec = self.paths.recommend_ram(self.max_system_ram);
-                        if let Ok(saved) = self.paths.load_settings() {
-                            self.settings.ram_gb = saved.ram_gb.clamp(1, self.max_system_ram);
-                            self.settings.auto_ram = saved.auto_ram;
-                        }
-                        let target_h = if self.available_update.is_some() {
-                            SETTINGS_SIZE.y + 55.0
-                        } else {
-                            SETTINGS_SIZE.y
+                    } else if let Some(details) = crashed_details {
+                        let _ = crate::append_error_log(&self.paths, &details.summary);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        resize_and_center(ctx, CRASH_SIZE);
+
+                        self.screen = Screen::Crash {
+                            details,
+                            uploading: false,
+                            upload_rx: None,
+                            mclogs_url: None,
+                            upload_error: None,
+                            copied: false,
                         };
-                        resize_and_center(ctx, Vec2::new(SETTINGS_SIZE.x, target_h));
-                        self.screen = Screen::Settings;
+                    } else if let Some(err) = error_msg {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        crate::log_and_show_error(&self.paths, &err);
+                        go_back_to_settings = true;
                     }
                 }
+
+                Screen::Crash {
+                    details,
+                    uploading,
+                    upload_rx,
+                    mclogs_url,
+                    upload_error,
+                    copied,
+                } => {
+                    if let Some(rx) = upload_rx {
+                        if let Ok(res) = rx.try_recv() {
+                            *uploading = false;
+                            *upload_rx = None;
+                            match res {
+                                Ok(url) => {
+                                    *mclogs_url = Some(url);
+                                    *upload_error = None;
+                                }
+                                Err(err) => {
+                                    *upload_error = Some(err);
+                                }
+                            }
+                        }
+                    }
+
+                    ui.label(
+                        RichText::new("Сбой запуска Minecraft")
+                            .size(18.0)
+                            .strong()
+                            .color(theme.warning),
+                    );
+                    ui.add_space(8.0);
+
+                    egui::Frame::none()
+                        .fill(theme.panel)
+                        .stroke(egui::Stroke::new(1.0_f32, theme.border))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(egui::Margin::same(12.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .max_height(155.0)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&details.summary)
+                                            .size(13.0)
+                                            .color(theme.fg),
+                                    );
+                                    if let Some(path) = &details.report_path {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(format!("Файл: {}", path.display()))
+                                                .size(11.5)
+                                                .color(theme.secondary),
+                                        );
+                                    }
+                                });
+                        });
+
+                    ui.add_space(12.0);
+
+                    // Блок выгрузки на MCLogs
+                    egui::Frame::none()
+                        .fill(theme.panel)
+                        .stroke(egui::Stroke::new(1.0_f32, theme.border))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if *uploading {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Загрузка полного лога на MCLogs...")
+                                            .size(13.0)
+                                            .color(theme.fg),
+                                    );
+                                });
+                            } else if let Some(url) = mclogs_url {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("MCLogs:")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(theme.secondary),
+                                    );
+                                    ui.hyperlink_to(
+                                        RichText::new(url.as_str())
+                                            .size(13.0)
+                                            .color(theme.accent),
+                                        url.as_str(),
+                                    );
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let copy_label = if *copied {
+                                                "Скопировано"
+                                            } else {
+                                                "Копировать"
+                                            };
+                                            let copy_btn = egui::Button::new(
+                                                RichText::new(copy_label)
+                                                    .size(12.0)
+                                                    .color(theme.accent_text),
+                                            )
+                                            .fill(theme.accent)
+                                            .rounding(Rounding::same(4.0));
+
+                                            if ui
+                                                .add(copy_btn)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                ctx.copy_text(url.clone());
+                                                *copied = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Нужно скинуть лог другу или в поддержку?")
+                                            .size(12.5)
+                                            .color(theme.secondary),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let upload_btn = egui::Button::new(
+                                                RichText::new("Загрузить на MCLogs")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(theme.accent_text),
+                                            )
+                                            .fill(theme.accent)
+                                            .rounding(Rounding::same(4.0));
+
+                                            if ui
+                                                .add(upload_btn)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                *uploading = true;
+                                                *upload_error = None;
+                                                *copied = false;
+
+                                                let (tx, rx) = mpsc::channel();
+                                                let log_to_send = details.full_log.clone();
+                                                let ctx_clone = ctx.clone();
+                                                std::thread::spawn(move || {
+                                                    let res = upload_to_mclogs(&log_to_send)
+                                                        .map_err(|e| format!("{e:#}"));
+                                                    let _ = tx.send(res);
+                                                    ctx_clone.request_repaint();
+                                                });
+                                                *upload_rx = Some(rx);
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+
+                            if let Some(err) = upload_error {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(err.as_str())
+                                        .size(12.0)
+                                        .color(theme.warning),
+                                );
+                            }
+                        });
+
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        ui.horizontal(|ui| {
+                            let folder_btn = egui::Button::new(
+                                RichText::new("Открыть папку game")
+                                    .size(12.5)
+                                    .color(theme.fg),
+                            )
+                            .fill(theme.panel)
+                            .stroke(egui::Stroke::new(1.0_f32, theme.border))
+                            .rounding(Rounding::same(4.0))
+                            .min_size(Vec2::new(0.0, 34.0));
+
+                            if ui
+                                .add(folder_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                open_folder(&self.paths.game);
+                            }
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let back_btn = egui::Button::new(
+                                        RichText::new("В настройки")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(theme.fg),
+                                    )
+                                    .fill(theme.panel)
+                                    .stroke(egui::Stroke::new(1.0_f32, theme.border))
+                                    .rounding(Rounding::same(4.0))
+                                    .min_size(Vec2::new(124.0, 34.0));
+
+                                    if ui
+                                        .add(back_btn)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        go_back_to_settings = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                }
             });
+
+        if go_back_to_settings {
+            self.return_to_settings(ctx);
+        }
 
         let border_painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
