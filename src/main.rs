@@ -5,7 +5,6 @@ mod installer;
 mod runner;
 mod settings;
 mod ui;
-mod ui_themes;
 mod updater;
 
 use anyhow::Result;
@@ -14,7 +13,7 @@ use settings::{LauncherPaths, LauncherSettings};
 use std::fs;
 use std::io::Write;
 use std::sync::Arc;
-use ui_themes::ThemeMode;
+use ui::themes::ThemeMode;
 
 pub const ICON_WHITE_BYTES: &[u8] = include_bytes!("../avatar_white.ico");
 pub const ICON_BLACK_BYTES: &[u8] = include_bytes!("../avatar_black.ico");
