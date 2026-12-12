@@ -176,6 +176,7 @@ impl LauncherApp {
     fn render_custom_titlebar(&self, ctx: &egui::Context, theme: &Theme) {
         egui::TopBottomPanel::top("custom_titlebar")
             .exact_height(TITLEBAR_HEIGHT)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::none()
                     .fill(theme.header)
