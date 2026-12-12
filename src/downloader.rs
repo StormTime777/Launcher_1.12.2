@@ -97,8 +97,7 @@ async fn resolve_minecraft_inside_url(client: &Client, url: &str) -> Result<Stri
     let links = extract_mc_inside_download_links(&html);
     if links.is_empty() {
         anyhow::bail!(
-            "На странице Minecraft Inside не найдена ссылка для скачивания архива.
-Попробуй скопировать прямую ссылку вида https://minecraft-inside.ru/download/..."
+            "На странице Minecraft Inside не найдена ссылка для скачивания архива.\nПопробуй скопировать прямую ссылку вида https://minecraft-inside.ru/download/..."
         );
     }
 
@@ -267,10 +266,7 @@ pub async fn download_and_install_pack(
     if detect_archive_format(&archive_path)?.is_none() {
         let _ = fs::remove_file(&archive_path);
         anyhow::bail!(
-            "Файл или ссылка не является ZIP/RAR-архивом (сервер вернул HTML-страницу или файл повреждён).
-
-Источник:
-{source_label}"
+            "Файл или ссылка не является ZIP/RAR-архивом (сервер вернул HTML-страницу или файл повреждён).\n\nИсточник:\n{source_label}"
         );
     }
 
@@ -286,6 +282,13 @@ pub async fn download_and_install_pack(
     tokio::task::spawn_blocking(move || -> Result<()> {
         let pack_root = find_pack_root(&extract_for_copy);
 
+        // Защита от случайной установки ресурс-пака вместо сборки (иначе clean_game_dirs снесёт моды и миры)
+        if is_resource_pack_root(&pack_root) {
+            anyhow::bail!(
+                "Выбранный архив является ресурс-паком (содержит pack.mcmeta и assets), а не сборкой.\nПомести его в папку game\\resourcepacks, а в поле сборки укажи архив с модами/картой."
+            );
+        }
+
         clean_game_dirs(&game_dir)?;
         copy_pack_contents(&pack_root, &game_dir, true)?;
         remove_tl_mods(&game_dir)?;
@@ -298,6 +301,16 @@ pub async fn download_and_install_pack(
 
     report(&progress, 100, "Сборка установлена.");
     Ok(())
+}
+
+fn is_resource_pack_root(root: &Path) -> bool {
+    let has_mcmeta = root.join("pack.mcmeta").is_file();
+    let has_assets = root.join("assets").is_dir();
+    let has_modpack_markers = ["mods", "config", "saves", "shaderpacks", "scripts"]
+        .iter()
+        .any(|m| root.join(m).exists());
+
+    has_mcmeta && has_assets && !has_modpack_markers
 }
 
 fn clean_game_dirs(game_dir: &Path) -> Result<()> {
@@ -331,6 +344,7 @@ fn clean_game_dirs(game_dir: &Path) -> Result<()> {
 }
 
 fn find_pack_root(extract_dir: &Path) -> PathBuf {
+    // 1. Ищем папки .minecraft / minecraft, но ИСКЛЮЧАЕМ assets/minecraft (внутренность ресурс-паков)
     let mut mc_dirs: Vec<(usize, PathBuf)> = WalkDir::new(extract_dir)
         .min_depth(1)
         .max_depth(5)
@@ -339,7 +353,21 @@ fn find_pack_root(extract_dir: &Path) -> PathBuf {
         .filter(|e| e.file_type().is_dir())
         .filter(|e| {
             let name = e.file_name().to_string_lossy();
-            name.eq_ignore_ascii_case(".minecraft") || name.eq_ignore_ascii_case("minecraft")
+            let is_mc_name =
+                name.eq_ignore_ascii_case(".minecraft") || name.eq_ignore_ascii_case("minecraft");
+            if !is_mc_name {
+                return false;
+            }
+
+            // Если родительская папка называется assets (например, resourcepacks/Pack/assets/minecraft), это ресурс-пак
+            let parent_is_assets = e
+                .path()
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().eq_ignore_ascii_case("assets"))
+                .unwrap_or(false);
+
+            !parent_is_assets
         })
         .map(|e| (e.depth(), e.into_path()))
         .collect();
@@ -349,6 +377,7 @@ fn find_pack_root(extract_dir: &Path) -> PathBuf {
         return path;
     }
 
+    // 2. Ищем корень по маркерам сборки (mods, config, saves, resourcepacks и т.д.)
     const MARKERS: &[&str] = &[
         "mods",
         "config",
