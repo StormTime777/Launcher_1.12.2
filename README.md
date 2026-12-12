@@ -5,8 +5,7 @@
 
 > **Примечание:** код проекта написан с помощью **Gemini Neon**.
 
-<img width="695" height="808" alt="Скриншот-07-12-2026 12_30_44" src="https://github.com/user-attachments/assets/60e5bde8-04c8-4e0c-89d0-bb5fb11d4cd5" />
-
+<img width="693" height="844" alt="Скриншот-11-12-2026 14_41_25" src="https://github.com/user-attachments/assets/7702089f-e7d2-4ecd-b49f-14538738efce" />
 
 ## Возможности
 
