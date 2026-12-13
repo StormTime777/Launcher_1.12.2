@@ -171,19 +171,41 @@ pub fn launch_minecraft(
         cb();
     }
 
-    for _ in 0..80 {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                let details = diagnose_crash(paths, launch_time, status.code());
-                paths.write_log(&format!("Обнаружен сбой при запуске:\n{}", details.summary));
-                return Ok(LaunchOutcome::Crashed(details));
-            }
-            break;
-        }
+    // Ждём завершения процесса на всём протяжении игровой сессии
+    let status = child.wait().context("Ошибка ожидания процесса Minecraft")?;
+    paths.write_log(&format!("Процесс Minecraft завершён. Статус: {status}"));
+
+    if status.success() {
+        return Ok(LaunchOutcome::Clean);
     }
 
-    Ok(LaunchOutcome::Clean)
+    // В Forge 1.12.2 штатный выход из меню иногда возвращает ненулевой код (например, 1)
+    // после записи "Stopping!" в latest.log. Если нового crash-report нет, считаем выход штатным.
+    let has_crash_file = find_recent_crash_report(&paths.game, launch_time).is_some()
+        || find_recent_hs_err(&paths.game, launch_time).is_some();
+
+    if !has_crash_file && is_graceful_shutdown(&paths.game) {
+        paths.write_log("Обнаружено штатное завершение (Stopping!), окно краша не требуется.");
+        return Ok(LaunchOutcome::Clean);
+    }
+
+    let details = diagnose_crash(paths, launch_time, status.code());
+    paths.write_log(&format!("Обнаружен аварийный выход:
+{}", details.summary));
+    Ok(LaunchOutcome::Crashed(details))
+}
+
+fn is_graceful_shutdown(game_dir: &Path) -> bool {
+    let latest_log = game_dir.join("logs").join("latest.log");
+    let Ok(text) = fs::read_to_string(&latest_log) else {
+        return false;
+    };
+
+    text.lines().rev().take(15).any(|line| {
+        line.contains("Stopping!")
+            || line.contains("SoundSystem shutting down...")
+            || line.contains("Unloading dimension")
+    })
 }
 
 fn diagnose_crash(
@@ -198,12 +220,23 @@ fn diagnose_crash(
     if let Some((report_path, content)) = find_recent_crash_report(&paths.game, since) {
         let short = summarize_crash_text(&content);
         let summary = format!(
-            "Minecraft аварийно завершился на старте (код {code_str}).\n\n{short}"
+            "Minecraft аварийно завершился (код {code_str}).\n\n{short}"
         );
         return CrashDetails {
             summary,
             full_log: content,
             report_path: Some(report_path),
+        };
+    }
+
+    if let Some((hs_path, content)) = find_recent_hs_err(&paths.game, since) {
+        let summary = format!(
+            "Критическая ошибка Java / нативных библиотек (код {code_str}).\n\nВозможная причина: сбой драйвера видеокарты, шейдеров или нехватка памяти."
+        );
+        return CrashDetails {
+            summary,
+            full_log: content,
+            report_path: Some(hs_path),
         };
     }
 
@@ -215,15 +248,15 @@ fn diagnose_crash(
                 "Minecraft завершился из-за нехватки оперативной памяти (код {code_str}). Увеличь объём ОЗУ в настройках."
             )
         } else {
-            let tail: Vec<&str> = text.lines().rev().take(8).collect();
+            let tail: Vec<&str> = text.lines().rev().take(10).collect();
             if !tail.is_empty() {
                 let joined: Vec<&str> = tail.into_iter().rev().collect();
                 format!(
-                    "Minecraft завершился сразу после запуска (код {code_str}).\n\nПоследние строки latest.log:\n{}",
+                    "Minecraft аварийно завершился (код {code_str}).\n\nПоследние строки latest.log:\n{}",
                     joined.join("\n")
                 )
             } else {
-                format!("Процесс Minecraft завершился сразу после запуска (код выхода: {code_str}).")
+                format!("Процесс Minecraft аварийно завершился (код выхода: {code_str}).")
             }
         };
 
@@ -235,8 +268,7 @@ fn diagnose_crash(
     }
 
     let fallback_log = fs::read_to_string(&paths.log_file).unwrap_or_default();
-    let summary =
-        format!("Процесс Minecraft завершился сразу после запуска (код выхода: {code_str}).");
+    let summary = format!("Процесс Minecraft аварийно завершился (код выхода: {code_str}).");
 
     CrashDetails {
         full_log: if fallback_log.trim().is_empty() {
@@ -263,6 +295,40 @@ fn find_recent_crash_report(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) != Some("txt") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if modified >= threshold {
+            if newest.as_ref().map_or(true, |(prev_t, _)| modified > *prev_t) {
+                newest = Some((modified, path));
+            }
+        }
+    }
+
+    let (_, path) = newest?;
+    let content = fs::read_to_string(&path).ok()?;
+    Some((path, content))
+}
+
+fn find_recent_hs_err(
+    game_dir: &Path,
+    since: std::time::SystemTime,
+) -> Option<(PathBuf, String)> {
+    let entries = fs::read_dir(game_dir).ok()?;
+    let threshold = since
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(since);
+
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with("hs_err_pid") || !name.ends_with(".log") {
             continue;
         }
         let Ok(meta) = entry.metadata() else {

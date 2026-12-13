@@ -1,11 +1,10 @@
+use super::crash_view::{CrashViewAction, CrashViewState};
+use super::settings_view::{render_settings_view, SettingsAction, SettingsViewState};
 use super::skin_preview::SkinPreview;
 use super::themes::{Theme, ThemeMode};
-use super::widgets::{
-    archive_pick_button, folder_button, theme_toggle_button, titlebar_button,
-};
+use super::widgets::titlebar_button;
 use crate::downloader::download_and_install_pack;
 use crate::installer::{ensure_optifine, install_minecraft, ProgressUpdate};
-use crate::mclogs::upload_to_mclogs;
 use crate::runner::{launch_minecraft, CrashDetails, LaunchOutcome};
 use crate::settings::{LauncherPaths, LauncherSettings, RamRecommendation};
 use crate::updater::{check_for_update, download_and_apply_update, UpdateInfo, CURRENT_VERSION};
@@ -13,24 +12,13 @@ use eframe::egui::{self, RichText, Rounding, Vec2};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::time::Duration;
 use sysinfo::System;
 
 const SETTINGS_SIZE: Vec2 = Vec2::new(554.0, 675.0);
 const PROGRESS_SIZE: Vec2 = Vec2::new(420.0, 162.0);
 const CRASH_SIZE: Vec2 = Vec2::new(520.0, 390.0);
 const TITLEBAR_HEIGHT: f32 = 32.0;
-
-const JVM_PRESETS: &[(&str, &str)] = &[
-    ("Стандарт", ""),
-    (
-        "G1GC (сборки)",
-        "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=50 -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=8M -XX:G1ReservePercent=20",
-    ),
-    (
-        "Слабый ПК",
-        "-XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+UseStringDeduplication -Dfml.readTimeout=120",
-    ),
-];
 
 pub fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -55,7 +43,7 @@ fn load_icon_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<eg
     Some(ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
 }
 
-fn open_folder(path: &Path) {
+pub(super) fn open_folder(path: &Path) {
     let _ = std::fs::create_dir_all(path);
     #[cfg(windows)]
     {
@@ -63,7 +51,7 @@ fn open_folder(path: &Path) {
     }
 }
 
-fn open_log_file(paths: &LauncherPaths) {
+pub(super) fn open_log_file(paths: &LauncherPaths) {
     if !paths.log_file.exists() {
         paths.write_log("Лог-файл открыт пользователем.");
     }
@@ -116,14 +104,7 @@ enum Screen {
         status: String,
         rx: Receiver<WorkerEvent>,
     },
-    Crash {
-        details: CrashDetails,
-        uploading: bool,
-        upload_rx: Option<Receiver<Result<String, String>>>,
-        mclogs_url: Option<String>,
-        upload_error: Option<String>,
-        copied: bool,
-    },
+    Crash(CrashViewState),
 }
 
 pub struct LauncherApp {
@@ -140,6 +121,7 @@ pub struct LauncherApp {
     icon_black: Option<egui::TextureHandle>,
     icons_loaded: bool,
     skin_preview: SkinPreview,
+    hidden_in_background: bool,
     screen: Screen,
 }
 
@@ -181,11 +163,13 @@ impl LauncherApp {
             icon_black: None,
             icons_loaded: false,
             skin_preview,
+            hidden_in_background: false,
             screen: Screen::Settings,
         }
     }
 
     fn return_to_settings(&mut self, ctx: &egui::Context) {
+        self.hidden_in_background = false;
         self.ram_rec = self.paths.recommend_ram(self.max_system_ram);
         if let Ok(saved) = self.paths.load_settings() {
             self.settings.ram_gb = saved.ram_gb.clamp(1, self.max_system_ram);
@@ -198,6 +182,16 @@ impl LauncherApp {
         };
         resize_and_center(ctx, Vec2::new(SETTINGS_SIZE.x, target_h));
         self.screen = Screen::Settings;
+    }
+
+    fn show_crash_screen(&mut self, ctx: &egui::Context, details: CrashDetails) {
+        self.hidden_in_background = false;
+        let _ = crate::append_error_log(&self.paths, &details.summary);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        resize_and_center(ctx, CRASH_SIZE);
+
+        self.screen = Screen::Crash(CrashViewState::new(details));
     }
 
     fn render_custom_titlebar(&self, ctx: &egui::Context, theme: &Theme) {
@@ -441,7 +435,6 @@ impl LauncherApp {
             match result {
                 Ok(LaunchOutcome::Clean) => {
                     let _ = tx.send(WorkerEvent::Done);
-                    // Завершаем процесс напрямую, так как скрытое окно в Windows может не разбудить update()
                     std::process::exit(0);
                 }
                 Ok(LaunchOutcome::Crashed(details)) => {
@@ -461,11 +454,46 @@ impl LauncherApp {
 
         resize_and_center(ctx, PROGRESS_SIZE);
 
+        self.hidden_in_background = false;
         self.screen = Screen::Installing {
             percent: 0,
             status: "Подготовка...".to_string(),
             rx,
         };
+    }
+
+    fn poll_background_worker(&mut self, ctx: &egui::Context) -> bool {
+        let mut crashed: Option<CrashDetails> = None;
+        let mut error_msg: Option<String> = None;
+
+        if let Screen::Installing { rx, .. } = &mut self.screen {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    WorkerEvent::Done => std::process::exit(0),
+                    WorkerEvent::Crashed(details) => crashed = Some(details),
+                    WorkerEvent::Error(err) => error_msg = Some(err),
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some(details) = crashed {
+            self.show_crash_screen(ctx, details);
+            false
+        } else if let Some(err) = error_msg {
+            self.hidden_in_background = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            crate::log_and_show_error(&self.paths, &err);
+            self.return_to_settings(ctx);
+            false
+        } else {
+            // Пока окно скрыто в фоне во время игры, VSync отключён драйвером.
+            // Ставим цикл отрисовки на паузу, чтобы не грузить ядро CPU вхолостую.
+            std::thread::sleep(Duration::from_millis(250));
+            ctx.request_repaint_after(Duration::from_millis(250));
+            true
+        }
     }
 }
 
@@ -473,6 +501,10 @@ impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) {
             std::process::exit(0);
+        }
+
+        if self.hidden_in_background && self.poll_background_worker(ctx) {
+            return;
         }
 
         if !self.icons_loaded {
@@ -532,412 +564,31 @@ impl eframe::App for LauncherApp {
 
         let panel_margin = match self.screen {
             Screen::Settings => egui::Margin::same(24.0),
-            Screen::Installing { .. } => egui::Margin::symmetric(22.0, 16.0),
-            Screen::Crash { .. } => egui::Margin::symmetric(22.0, 16.0),
+            Screen::Installing { .. } | Screen::Crash(_) => egui::Margin::symmetric(22.0, 16.0),
         };
 
+        let mut settings_action = SettingsAction::None;
         let mut go_back_to_settings = false;
+        let mut pending_crash: Option<CrashDetails> = None;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(theme.bg).inner_margin(panel_margin))
             .show(ctx, |ui| match &mut self.screen {
                 Screen::Settings => {
-                    if let Some(upd) = self.available_update.clone() {
-                        egui::Frame::none()
-                            .fill(theme.panel)
-                            .stroke(egui::Stroke::new(1.0_f32, theme.accent))
-                            .rounding(Rounding::same(6.0))
-                            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Доступна новая версия лаунчера: v{}",
-                                            upd.version
-                                        ))
-                                        .size(13.0)
-                                        .color(theme.fg),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let btn = egui::Button::new(
-                                                RichText::new("Обновить")
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(theme.accent_text),
-                                            )
-                                            .fill(theme.accent)
-                                            .rounding(Rounding::same(4.0));
-
-                                            if ui.add(btn).clicked() {
-                                                self.start_update(ctx, upd);
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                        ui.add_space(12.0);
-                    }
-
-                    ui.label(
-                        RichText::new("ИГРОВОЙ НИК")
-                            .size(11.0)
-                            .strong()
-                            .color(theme.secondary),
+                    settings_action = render_settings_view(
+                        ui,
+                        &theme,
+                        SettingsViewState {
+                            paths: &self.paths,
+                            settings: &mut self.settings,
+                            force_update: &mut self.force_update,
+                            max_system_ram: self.max_system_ram,
+                            ram_rec: &mut self.ram_rec,
+                            warning: self.warning.as_deref(),
+                            available_update: self.available_update.clone(),
+                            skin_preview: &self.skin_preview,
+                        },
                     );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let avatar_size = Vec2::new(34.0, 34.0);
-                        let (avatar_rect, avatar_resp) =
-                            ui.allocate_exact_size(avatar_size, egui::Sense::hover());
-
-                        if ui.is_rect_visible(avatar_rect) {
-                            let painter = ui.painter();
-                            painter.rect_filled(avatar_rect, Rounding::same(4.0), theme.panel);
-                            painter.rect_stroke(
-                                avatar_rect,
-                                Rounding::same(4.0),
-                                egui::Stroke::new(1.0_f32, theme.border),
-                            );
-
-                            if let Some(tex) =
-                                self.skin_preview.current_texture(self.settings.use_ely_by)
-                            {
-                                let img_rect = egui::Rect::from_center_size(
-                                    avatar_rect.center(),
-                                    Vec2::splat(24.0),
-                                );
-                                egui::Image::new(tex).paint_at(ui, img_rect);
-                            }
-                        }
-
-                        let avatar_hint =
-                            if self.skin_preview.is_custom_loaded(self.settings.use_ely_by) {
-                                "Скин Ely.by"
-                            } else {
-                                "Стандартный скин"
-                            };
-                        avatar_resp.on_hover_text(avatar_hint);
-
-                        let text_margin = egui::Margin::symmetric(10.0, 8.0);
-                        let input_width =
-                            (ui.available_width() - text_margin.sum().x).max(100.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.username)
-                                .desired_width(input_width)
-                                .margin(text_margin)
-                                .vertical_align(egui::Align::Center)
-                                .font(egui::FontId::proportional(14.0)),
-                        );
-                    });
-
-                    ui.add_space(16.0);
-                    ui.label(
-                        RichText::new("ССЫЛКА НА СБОРКУ ИЛИ ЛОКАЛЬНЫЙ АРХИВ")
-                            .size(11.0)
-                            .strong()
-                            .color(theme.secondary),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let btn_size = Vec2::new(34.0, 34.0);
-                        let text_margin = egui::Margin::symmetric(10.0, 8.0);
-                        let input_width =
-                            (ui.available_width() - btn_size.x * 2.0 - 12.0 - text_margin.sum().x)
-                                .max(100.0);
-
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.build_url)
-                                .desired_width(input_width)
-                                .margin(text_margin)
-                                .vertical_align(egui::Align::Center)
-                                .font(egui::FontId::proportional(13.5)),
-                        );
-
-                        if archive_pick_button(ui, btn_size, &theme)
-                            .on_hover_text("Выбрать локальный .zip / .rar архив")
-                            .clicked()
-                        {
-                            if let Some(file) = rfd::FileDialog::new()
-                                .add_filter("Архив сборки", &["zip", "rar"])
-                                .pick_file()
-                            {
-                                self.settings.build_url = file.to_string_lossy().to_string();
-                            }
-                        }
-
-                        if folder_button(ui, btn_size, &theme)
-                            .on_hover_text("Открыть папку game")
-                            .clicked()
-                        {
-                            open_folder(&self.paths.game);
-                        }
-                    });
-
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("АРГУМЕНТЫ JAVA")
-                                .size(11.0)
-                                .strong()
-                                .color(theme.secondary),
-                        );
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for (label, args) in JVM_PRESETS.iter().rev() {
-                                let is_active = self.settings.java_args.trim() == *args;
-                                let fill = if is_active {
-                                    theme.accent
-                                } else {
-                                    theme.panel
-                                };
-                                let text_col = if is_active {
-                                    theme.accent_text
-                                } else {
-                                    theme.secondary
-                                };
-
-                                let btn = egui::Button::new(
-                                    RichText::new(*label).size(10.5).color(text_col),
-                                )
-                                .fill(fill)
-                                .stroke(egui::Stroke::new(1.0_f32, theme.border))
-                                .rounding(Rounding::same(3.0))
-                                .min_size(Vec2::new(0.0, 18.0));
-
-                                if ui
-                                    .add(btn)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    self.settings.java_args = (*args).to_string();
-                                }
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.java_args)
-                            .desired_width(f32::INFINITY)
-                            .margin(egui::Margin::symmetric(10.0, 8.0))
-                            .vertical_align(egui::Align::Center)
-                            .font(egui::FontId::proportional(13.5)),
-                    );
-
-                    ui.add_space(20.0);
-                    egui::Frame::none()
-                        .fill(theme.panel)
-                        .stroke(egui::Stroke::new(1.0_f32, theme.border))
-                        .rounding(Rounding::same(6.0))
-                        .inner_margin(egui::Margin::same(16.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Оперативная память").size(14.0).strong());
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{} ГБ", self.settings.ram_gb))
-                                                .size(18.0)
-                                                .strong()
-                                                .color(theme.accent),
-                                        );
-                                    },
-                                );
-                            });
-                            ui.label(
-                                RichText::new(format!(
-                                    "Всего в системе: {} ГБ",
-                                    self.max_system_ram
-                                ))
-                                .color(theme.secondary),
-                            );
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                let rec_text = if self.ram_rec.mod_count > 0 {
-                                    format!(
-                                        "Рекомендуется: {} ГБ ({} мод., {:.0} МБ)",
-                                        self.ram_rec.recommended_gb,
-                                        self.ram_rec.mod_count,
-                                        self.ram_rec.total_mb
-                                    )
-                                } else {
-                                    format!(
-                                        "Рекомендуется: {} ГБ (базовый клиент)",
-                                        self.ram_rec.recommended_gb
-                                    )
-                                };
-
-                                ui.label(
-                                    RichText::new(rec_text)
-                                        .size(11.5)
-                                        .color(theme.secondary),
-                                );
-
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let is_auto = self.settings.auto_ram;
-                                        let fill = if is_auto {
-                                            theme.accent
-                                        } else {
-                                            theme.bg
-                                        };
-                                        let text_col = if is_auto {
-                                            theme.accent_text
-                                        } else {
-                                            theme.secondary
-                                        };
-
-                                        let btn = egui::Button::new(
-                                            RichText::new("Авто")
-                                                .size(10.5)
-                                                .color(text_col),
-                                        )
-                                        .fill(fill)
-                                        .stroke(egui::Stroke::new(1.0_f32, theme.border))
-                                        .rounding(Rounding::same(3.0))
-                                        .min_size(Vec2::new(42.0, 18.0));
-
-                                        let hint = if is_auto {
-                                            "Автоподбор ОЗУ включён (нажмите, чтобы выбрать вручную)"
-                                        } else {
-                                            "Включить автоподбор ОЗУ под сборку"
-                                        };
-
-                                        if ui
-                                            .add(btn)
-                                            .on_hover_text(hint)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
-                                            self.settings.auto_ram = !self.settings.auto_ram;
-                                            if self.settings.auto_ram {
-                                                self.ram_rec =
-                                                    self.paths.recommend_ram(self.max_system_ram);
-                                                self.settings.ram_gb =
-                                                    self.ram_rec.recommended_gb;
-                                            }
-                                            let _ = self.paths.save_settings(&self.settings);
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add_space(8.0);
-                            ui.spacing_mut().slider_width = ui.available_width();
-                            ui.add_enabled(
-                                !self.settings.auto_ram,
-                                egui::Slider::new(
-                                    &mut self.settings.ram_gb,
-                                    1..=self.max_system_ram,
-                                )
-                                .show_value(false),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("1 ГБ").size(11.0).color(theme.secondary),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{} ГБ", self.max_system_ram))
-                                                .size(11.0)
-                                                .color(theme.secondary),
-                                        );
-                                    },
-                                );
-                            });
-                        });
-
-                    ui.add_space(16.0);
-                    ui.checkbox(&mut self.force_update, "Принудительно обновить сборку");
-                    ui.add_space(6.0);
-                    ui.checkbox(
-                        &mut self.settings.no_gui,
-                        "При следующем запуске пропустить GUI",
-                    );
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut self.settings.use_ely_by, "Система скинов Ely.by");
-
-                    if let Some(warn) = &self.warning {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new(warn).color(theme.warning));
-                    }
-
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 42.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                if theme_toggle_button(ui, Vec2::new(42.0, 42.0), &theme).clicked()
-                                {
-                                    self.theme_mode = self.theme_mode.toggle();
-                                    self.settings.theme = self.theme_mode.id().to_string();
-                                    let _ = self.paths.save_settings(&self.settings);
-
-                                    let is_dark = self.theme_mode == ThemeMode::Dark;
-                                    #[cfg(windows)]
-                                    crate::apply_window_icon(frame, is_dark);
-                                }
-
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let btn_resp = ui
-                                            .allocate_ui_with_layout(
-                                                Vec2::new(162.0, 42.0),
-                                                egui::Layout::centered_and_justified(
-                                                    egui::Direction::LeftToRight,
-                                                ),
-                                                |ui| {
-                                                    let btn = egui::Button::new(
-                                                        RichText::new("Запустить")
-                                                            .size(14.5)
-                                                            .strong()
-                                                            .color(theme.accent_text),
-                                                    )
-                                                    .fill(theme.accent)
-                                                    .rounding(Rounding::same(4.0));
-                                                    ui.add(btn)
-                                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                },
-                                            )
-                                            .inner;
-
-                                        let trigger_launch = btn_resp.clicked()
-                                            || ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        let mut trigger_reinstall_core = false;
-
-                                        btn_resp.context_menu(|ui| {
-                                            ui.set_min_width(210.0);
-                                            if ui
-                                                .button("Переустановить Forge и библиотеки")
-                                                .clicked()
-                                            {
-                                                trigger_reinstall_core = true;
-                                                ui.close_menu();
-                                            }
-                                            if ui.button("Открыть лог лаунчера").clicked() {
-                                                open_log_file(&self.paths);
-                                                ui.close_menu();
-                                            }
-                                        });
-
-                                        if trigger_reinstall_core {
-                                            self.reinstall_core_and_launch(ctx);
-                                        } else if trigger_launch {
-                                            self.start_launch(ctx);
-                                        }
-                                    },
-                                );
-                            },
-                        );
-                    });
                 }
 
                 Screen::Installing {
@@ -946,7 +597,6 @@ impl eframe::App for LauncherApp {
                     rx,
                 } => {
                     let mut finished = false;
-                    let mut crashed_details: Option<CrashDetails> = None;
                     let mut error_msg = None;
 
                     while let Ok(ev) = rx.try_recv() {
@@ -956,10 +606,11 @@ impl eframe::App for LauncherApp {
                                 *status = upd.status;
                             }
                             WorkerEvent::GameStarted => {
+                                self.hidden_in_background = true;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                             }
                             WorkerEvent::Done => finished = true,
-                            WorkerEvent::Crashed(details) => crashed_details = Some(details),
+                            WorkerEvent::Crashed(details) => pending_crash = Some(details),
                             WorkerEvent::Error(err) => error_msg = Some(err),
                         }
                     }
@@ -984,21 +635,8 @@ impl eframe::App for LauncherApp {
                     if finished {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         std::process::exit(0);
-                    } else if let Some(details) = crashed_details {
-                        let _ = crate::append_error_log(&self.paths, &details.summary);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        resize_and_center(ctx, CRASH_SIZE);
-
-                        self.screen = Screen::Crash {
-                            details,
-                            uploading: false,
-                            upload_rx: None,
-                            mclogs_url: None,
-                            upload_error: None,
-                            copied: false,
-                        };
                     } else if let Some(err) = error_msg {
+                        self.hidden_in_background = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         crate::log_and_show_error(&self.paths, &err);
@@ -1006,227 +644,35 @@ impl eframe::App for LauncherApp {
                     }
                 }
 
-                Screen::Crash {
-                    details,
-                    uploading,
-                    upload_rx,
-                    mclogs_url,
-                    upload_error,
-                    copied,
-                } => {
-                    if let Some(rx) = upload_rx {
-                        if let Ok(res) = rx.try_recv() {
-                            *uploading = false;
-                            *upload_rx = None;
-                            match res {
-                                Ok(url) => {
-                                    *mclogs_url = Some(url);
-                                    *upload_error = None;
-                                }
-                                Err(err) => {
-                                    *upload_error = Some(err);
-                                }
-                            }
-                        }
+                Screen::Crash(crash_state) => {
+                    if matches!(
+                        crash_state.render(ui, ctx, &theme, &self.paths.game),
+                        CrashViewAction::BackToSettings
+                    ) {
+                        go_back_to_settings = true;
                     }
-
-                    ui.label(
-                        RichText::new("Сбой запуска Minecraft")
-                            .size(18.0)
-                            .strong()
-                            .color(theme.warning),
-                    );
-                    ui.add_space(8.0);
-
-                    egui::Frame::none()
-                        .fill(theme.panel)
-                        .stroke(egui::Stroke::new(1.0_f32, theme.border))
-                        .rounding(Rounding::same(6.0))
-                        .inner_margin(egui::Margin::same(12.0))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            egui::ScrollArea::vertical()
-                                .max_height(155.0)
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(&details.summary)
-                                            .size(13.0)
-                                            .color(theme.fg),
-                                    );
-                                    if let Some(path) = &details.report_path {
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            RichText::new(format!("Файл: {}", path.display()))
-                                                .size(11.5)
-                                                .color(theme.secondary),
-                                        );
-                                    }
-                                });
-                        });
-
-                    ui.add_space(12.0);
-
-                    egui::Frame::none()
-                        .fill(theme.panel)
-                        .stroke(egui::Stroke::new(1.0_f32, theme.border))
-                        .rounding(Rounding::same(6.0))
-                        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            if *uploading {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(
-                                        RichText::new("Загрузка полного лога на MCLogs...")
-                                            .size(13.0)
-                                            .color(theme.fg),
-                                    );
-                                });
-                            } else if let Some(url) = mclogs_url {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("MCLogs:")
-                                            .size(12.5)
-                                            .strong()
-                                            .color(theme.secondary),
-                                    );
-                                    ui.hyperlink_to(
-                                        RichText::new(url.as_str())
-                                            .size(13.0)
-                                            .color(theme.accent),
-                                        url.as_str(),
-                                    );
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let copy_label = if *copied {
-                                                "Скопировано"
-                                            } else {
-                                                "Копировать"
-                                            };
-                                            let copy_btn = egui::Button::new(
-                                                RichText::new(copy_label)
-                                                    .size(12.0)
-                                                    .color(theme.accent_text),
-                                            )
-                                            .fill(theme.accent)
-                                            .rounding(Rounding::same(4.0));
-
-                                            if ui
-                                                .add(copy_btn)
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                ctx.copy_text(url.clone());
-                                                *copied = true;
-                                            }
-                                        },
-                                    );
-                                });
-                            } else {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("Нужно скинуть лог другу или в поддержку?")
-                                            .size(12.5)
-                                            .color(theme.secondary),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let upload_btn = egui::Button::new(
-                                                RichText::new("Загрузить на MCLogs")
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(theme.accent_text),
-                                            )
-                                            .fill(theme.accent)
-                                            .rounding(Rounding::same(4.0));
-
-                                            if ui
-                                                .add(upload_btn)
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                *uploading = true;
-                                                *upload_error = None;
-                                                *copied = false;
-
-                                                let (tx, rx) = mpsc::channel();
-                                                let log_to_send = details.full_log.clone();
-                                                let ctx_clone = ctx.clone();
-                                                std::thread::spawn(move || {
-                                                    let res = upload_to_mclogs(&log_to_send)
-                                                        .map_err(|e| format!("{e:#}"));
-                                                    let _ = tx.send(res);
-                                                    ctx_clone.request_repaint();
-                                                });
-                                                *upload_rx = Some(rx);
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-
-                            if let Some(err) = upload_error {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(err.as_str())
-                                        .size(12.0)
-                                        .color(theme.warning),
-                                );
-                            }
-                        });
-
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                        ui.horizontal(|ui| {
-                            let folder_btn = egui::Button::new(
-                                RichText::new("Открыть папку game")
-                                    .size(12.5)
-                                    .color(theme.fg),
-                            )
-                            .fill(theme.panel)
-                            .stroke(egui::Stroke::new(1.0_f32, theme.border))
-                            .rounding(Rounding::same(4.0))
-                            .min_size(Vec2::new(0.0, 34.0));
-
-                            if ui
-                                .add(folder_btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                open_folder(&self.paths.game);
-                            }
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let back_btn = egui::Button::new(
-                                        RichText::new("В настройки")
-                                            .size(13.0)
-                                            .strong()
-                                            .color(theme.fg),
-                                    )
-                                    .fill(theme.panel)
-                                    .stroke(egui::Stroke::new(1.0_f32, theme.border))
-                                    .rounding(Rounding::same(4.0))
-                                    .min_size(Vec2::new(124.0, 34.0));
-
-                                    if ui
-                                        .add(back_btn)
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        go_back_to_settings = true;
-                                    }
-                                },
-                            );
-                        });
-                    });
                 }
             });
 
-        if go_back_to_settings {
+        match settings_action {
+            SettingsAction::None => {}
+            SettingsAction::Launch => self.start_launch(ctx),
+            SettingsAction::ReinstallCore => self.reinstall_core_and_launch(ctx),
+            SettingsAction::UpdateLauncher(info) => self.start_update(ctx, info),
+            SettingsAction::ToggleTheme => {
+                self.theme_mode = self.theme_mode.toggle();
+                self.settings.theme = self.theme_mode.id().to_string();
+                let _ = self.paths.save_settings(&self.settings);
+
+                let is_dark = self.theme_mode == ThemeMode::Dark;
+                #[cfg(windows)]
+                crate::apply_window_icon(frame, is_dark);
+            }
+        }
+
+        if let Some(details) = pending_crash {
+            self.show_crash_screen(ctx, details);
+        } else if go_back_to_settings {
             self.return_to_settings(ctx);
         }
 
